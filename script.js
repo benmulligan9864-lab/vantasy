@@ -123,14 +123,82 @@ async function fetchNFL() {
   });
 }
 
+async function fetchNHL() {
+  const response = await fetch(`${API_BASE}/api/nhl`);
+  if (!response.ok) throw new Error(`NHL server returned HTTP ${response.status}`);
+  const payload = await response.json();
+  const list = Array.isArray(payload.events) ? payload.events : [];
+
+  return list.map(event => {
+    const comp = event.competitions?.[0] || {};
+    const competitors = comp.competitors || [];
+    const homeTeam = competitors.find(t => t.homeAway === "home") || competitors[0] || {};
+    const awayTeam = competitors.find(t => t.homeAway === "away") || competitors[1] || {};
+    const statusType = event.status?.type || {};
+    const rawStatus = `${statusType.name || ""} ${statusType.description || ""}`;
+    const status = normaliseStatus(rawStatus, statusType.completed ? 100 : 0);
+
+    return makeEvent({
+      id: `nhl-${event.id}`, sourceId: event.id, league: "NHL", sport: "NHL",
+      home: homeTeam.team?.displayName || homeTeam.team?.name || "Home team",
+      away: awayTeam.team?.displayName || awayTeam.team?.name || "Away team",
+      homeAbbr: homeTeam.team?.abbreviation || "",
+      awayAbbr: awayTeam.team?.abbreviation || "",
+      date: event.date, venue: comp.venue?.fullName || "Venue not listed",
+      round: event.season?.name || "NHL",
+      status, statusText: statusType.detail || statusType.description || statusOf({status}),
+      homeScore: homeTeam.score == null ? null : Number(homeTeam.score),
+      awayScore: awayTeam.score == null ? null : Number(awayTeam.score),
+      source: "ESPN"
+    });
+  });
+}
+
+async function fetchBoxing() {
+  const response = await fetch(`${API_BASE}/api/boxing`);
+  if (!response.ok) throw new Error(`Boxing server returned HTTP ${response.status}`);
+  const payload = await response.json();
+  const list = Array.isArray(payload.events) ? payload.events : [];
+
+  return list.map((bout, index) => {
+    const boxerA = bout.boxers?.boxerA || bout.boxerA || bout.boxer1 || bout.fighter1 || {};
+    const boxerB = bout.boxers?.boxerB || bout.boxerB || bout.boxer2 || bout.fighter2 || {};
+    const nameOf = boxer => typeof boxer === "string"
+      ? boxer
+      : (boxer.name || boxer.fullName || [boxer.firstName, boxer.lastName].filter(Boolean).join(" ") || "Fighter");
+    const home = nameOf(boxerA);
+    const away = nameOf(boxerB);
+    const rawStatus = bout.status || "Scheduled";
+    const status = normaliseStatus(rawStatus, bout.completed ? 100 : 0);
+    const boutDate = bout.date || bout.scheduledDate || bout.startDate || null;
+    const venue = bout.location?.venue || bout.location?.name ||
+      (typeof bout.location === "string" ? bout.location : "Venue not listed");
+
+    return makeEvent({
+      id: `boxing-${bout.boutId || bout.id || index}`,
+      sourceId: bout.boutId || bout.id || index,
+      league: "Boxing", sport: "Boxing",
+      home, away, date: boutDate, venue,
+      round: bout.weight || bout.weightClass || "World-title bout",
+      status, statusText: rawStatus,
+      homeScore: null, awayScore: null,
+      source: "Open Boxing",
+      boutResult: bout.result || null,
+      titles: Array.isArray(bout.titles) ? bout.titles.join(", ") : (bout.titles || "")
+    });
+  });
+}
+
 function sortEvents(list) {
   const rank = {live:0,upcoming:1,finished:2};
   return list.sort((a,b) => (rank[a.status]-rank[b.status]) || (new Date(a.date||0)-new Date(b.date||0)));
 }
 async function refreshData() {
-  $("data-status").textContent = "Refreshing AFL, NFL and college football fixtures…";
+  $("data-status").textContent = "Refreshing AFL, NFL, NHL, Boxing and college football fixtures…";
   $("afl-connection").textContent = "AFL feed: checking…";
   if ($("nfl-connection")) $("nfl-connection").textContent = "NFL feed: checking…";
+  if ($("nhl-connection")) $("nhl-connection").textContent = "NHL feed: checking…";
+  if ($("boxing-connection")) $("boxing-connection").textContent = "Boxing feed: checking…";
   try {
     const afl = await fetchAFL();
     events = events.filter(e => e.league !== "AFL").concat(afl);
@@ -151,6 +219,34 @@ async function refreshData() {
     $("nfl-connection").className = "connection warn";
   }
 
+  try {
+    const nhl = await fetchNHL();
+    events = events.filter(e => e.league !== "NHL").concat(nhl);
+    if ($("nhl-connection")) {
+      $("nhl-connection").textContent = `NHL feed: connected · ${nhl.length} fixtures`;
+      $("nhl-connection").className = "connection good";
+    }
+  } catch(err) {
+    if ($("nhl-connection")) {
+      $("nhl-connection").textContent = `NHL feed: ${err.message}`;
+      $("nhl-connection").className = "connection warn";
+    }
+  }
+
+  try {
+    const boxing = await fetchBoxing();
+    events = events.filter(e => e.league !== "Boxing").concat(boxing);
+    if ($("boxing-connection")) {
+      $("boxing-connection").textContent = `Boxing feed: connected · ${boxing.length} scheduled bouts`;
+      $("boxing-connection").className = "connection good";
+    }
+  } catch(err) {
+    if ($("boxing-connection")) {
+      $("boxing-connection").textContent = `Boxing feed: ${err.message}`;
+      $("boxing-connection").className = "connection warn";
+    }
+  }
+
   if (cfbdKey) {
     try {
       const cfb = await fetchCFBD();
@@ -167,7 +263,9 @@ async function refreshData() {
   const aflCount = events.filter(e=>e.league==="AFL").length;
   const nflCount = events.filter(e=>e.league==="NFL").length;
   const cfbCount = events.filter(e=>e.league==="College Football").length;
-  $("data-status").textContent = `Loaded ${aflCount} AFL · ${nflCount} NFL · ${cfbCount} college football fixtures. Refreshes every minute.`;
+  const nhlCount = events.filter(e=>e.league==="NHL").length;
+  const boxingCount = events.filter(e=>e.league==="Boxing").length;
+  $("data-status").textContent = `Loaded ${aflCount} AFL · ${nflCount} NFL · ${nhlCount} NHL · ${boxingCount} scheduled boxing bouts · ${cfbCount} college football fixtures. Refreshes every minute.`;
 }
 function displayDate(date) {
   if (!date) return "Date not listed";
@@ -188,7 +286,7 @@ function cardHTML(e) {
 function visibleEvents() {
   return events.filter(e => {
     if (currentFilter==="All") return true;
-    if (["AFL","NFL","College Football"].includes(currentFilter)) return e.league===currentFilter;
+    if (["AFL","NFL","NHL","Boxing","College Football"].includes(currentFilter)) return e.league===currentFilter;
     return e.status===({Live:"live",Upcoming:"upcoming",Finished:"finished"}[currentFilter]);
   });
 }
@@ -252,6 +350,8 @@ function detailHTML(e) {
     <div class="detail-score">${score}</div>
     <p class="muted" style="text-align:center">${displayDate(e.date)} · ${safe(e.venue || "Venue not listed")} · ${safe(e.statusText || statusOf(e))}</p>
     ${e.league==="AFL" && e.scoreDetail ? `<p class="muted" style="text-align:center;margin-top:8px">Goals.behinds: ${safe(e.scoreDetail)}</p>`:""}
+    ${e.league==="Boxing" && e.titles ? `<p class="muted" style="text-align:center;margin-top:8px">${safe(e.titles)}</p>`:""}
+    ${e.league==="Boxing" && e.boutResult ? `<p class="muted" style="text-align:center;margin-top:8px">Result: ${safe(e.boutResult)}</p>`:""}
     ${probs ? `<h2 style="margin-top:25px">NFL GAME ESTIMATES</h2>
       <p class="muted">Statistical baseline calculated from completed games loaded for this season. These are estimates, not guarantees. Sample: ${probs.sample} games per team where available.</p>
       <div class="estimate-grid">
@@ -266,16 +366,14 @@ function detailHTML(e) {
       <p class="muted small">Model inputs: season scoring averages and win records from completed games currently loaded. Early-season or missing data can make estimates less reliable. Player-level estimates are not shown until verified player statistics are available.</p>`:""}
     <div class="detail-grid">
       <div class="detail-box"><h3>STARTING LINEUPS & SUBSTITUTES</h3><p>These live score feeds do not provide confirmed starting lineups and substitutes for every match. No players are being invented. Check the team's official match-day team sheet for confirmed selections.</p></div>
-      <div class="detail-box"><h3>PLAYER STATISTICS</h3><p>${e.status==="finished" ? "Game-level player statistics may be available from the college football data provider. AFL player-level stats are not supplied by the basic Squiggle feed." : "Player statistics will appear only when the connected provider publishes them. Live player-by-player stats are not included in the basic AFL feed."}</p></div>
+      <div class="detail-box"><h3>PLAYER STATISTICS</h3><p>${e.league==="Boxing" ? "The scheduled-bout feed lists fighters and event details; it does not provide full fighter statistics." : e.league==="NHL" ? "The connected NHL scoreboard provides team scores and match status; detailed player statistics are not included in this feed." : e.status==="finished" ? "Game-level player statistics may be available from the college football data provider. AFL player-level stats are not supplied by the basic Squiggle feed." : "Player statistics will appear only when the connected provider publishes them. Live player-by-player stats are not included in the basic AFL feed."}</p></div>
     </div>
     <div class="prediction-form">
       <h2>ADD A PREDICTION</h2>
       <label for="prediction-type">Prediction type</label>
       <select id="prediction-type">
-        <option value="winner">Match winner</option>
-        <option value="exact">Exact final score</option>
-        <option value="margin">Winning margin</option>
-        <option value="total">Combined score total</option>${e.league==="NFL" ? `<option value="market">NFL game prediction (10 markets)</option>` : ""}
+        <option value="winner">${e.league==="Boxing" ? "Fight winner" : "Match winner"}</option>
+        ${e.league==="Boxing" ? "" : `<option value="exact">Exact final score</option><option value="margin">Winning margin</option><option value="total">Combined score total</option>`}${e.league==="NFL" ? `<option value="market">NFL game prediction (10 markets)</option>` : ""}
       </select>
       <div id="prediction-fields"><label for="pick-winner">Who will win?</label><select id="pick-winner"><option value="${safe(e.home)}">${safe(e.home)}</option><option value="${safe(e.away)}">${safe(e.away)}</option>${e.league==="AFL" ? "" : ""}</select></div>
       <button class="primary-btn" id="add-prediction" ${e.status==="finished"?"disabled":""}>ADD TO MY PICKS</button>

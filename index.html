@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -24,7 +25,7 @@
     <div class="hero">
       <span class="tag">YOUR SPORTS FANTASY HUB</span>
       <h1>FOLLOW THE GAME.<br><span>CALL THE RESULT.</span></h1>
-      <p>Live fixtures, match information and free fantasy predictions for AFL, NFL and US college football.</p>
+      <p>Live fixtures, match information and free fantasy predictions for AFL, NFL, College Football, NHL and Boxing.</p>
       <button class="primary-btn" data-go="sports">EXPLORE MATCHES →</button>
     </div>
     <div class="stats">
@@ -37,11 +38,13 @@
   </section>
 
   <section id="sports" class="page">
-    <div class="page-heading"><span class="tag">FIXTURES & RESULTS</span><h1>MATCH CENTRE</h1><p>Choose a match to see its score, details and prediction options.</p></div>
+    <div class="page-heading"><span class="tag">FIXTURES & RESULTS</span><h1>MATCH CENTRE</h1><p>Choose a match or fight to see its details and free prediction options.</p></div>
     <div class="filters">
       <button class="filter-btn active" data-filter="All">All</button>
       <button class="filter-btn" data-filter="AFL">AFL</button>
       <button class="filter-btn" data-filter="NFL">NFL</button>
+      <button class="filter-btn" data-filter="NHL">NHL</button>
+      <button class="filter-btn" data-filter="Boxing">Boxing</button>
       <button class="filter-btn" data-filter="College Football">College Football</button>
       <button class="filter-btn" data-filter="Live">Live now</button>
       <button class="filter-btn" data-filter="Upcoming">Upcoming</button>
@@ -71,10 +74,22 @@
       <p>Uses the public Squiggle fixture and score feed. No API key is needed.</p>
       <div id="afl-connection" class="connection good">AFL feed: ready to connect</div>
       <hr>
+
       <h2>NFL</h2>
       <p>Uses ESPN's public scoreboard data for NFL fixtures, game status and scores. No API key is needed.</p>
       <div id="nfl-connection" class="connection warn">NFL feed: waiting to connect</div>
       <hr>
+
+      <h2>NHL</h2>
+      <p>Uses ESPN's public scoreboard data for NHL fixtures, game status and scores.</p>
+      <div id="nhl-connection" class="connection warn">NHL feed: waiting to connect</div>
+      <hr>
+
+      <h2>Boxing</h2>
+      <p>Uses scheduled world-title bout information from Open Boxing.</p>
+      <div id="boxing-connection" class="connection warn">Boxing feed: waiting to connect</div>
+      <hr>
+
       <h2>College football</h2>
       <p>College Football Data requires an API key. Enter it below if you already have one.</p>
       <label for="cfbd-key">College Football Data API key</label>
@@ -82,6 +97,7 @@
       <div class="button-row"><button id="save-key" class="primary-btn">SAVE KEY</button><button id="clear-key" class="secondary-btn">CLEAR</button></div>
       <p id="key-message" class="muted small">The key is stored only in this browser's local storage. Do not share it or publish it in code.</p>
       <hr>
+
       <h2>Refresh</h2>
       <p>Scores and fixture lists refresh automatically. You can also refresh manually.</p>
       <button id="refresh-now" class="secondary-btn">REFRESH DATA NOW</button>

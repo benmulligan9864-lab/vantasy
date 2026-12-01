@@ -69,7 +69,6 @@ async function getCollegeFootball(year, apiKey) {
 }
 
 // ESPN scoreboard supplies NFL fixtures, status and scores.
-// This endpoint is used for sports information only; no betting/odds data is requested.
 async function getNfl(year, week, seasonType) {
   const cacheKey = `nfl-${year}-${week || "all"}-${seasonType}`;
   return cached(cacheKey, async () => {
@@ -88,6 +87,39 @@ async function getNfl(year, week, seasonType) {
       season: data.season || null,
       week: data.week || null,
       events: Array.isArray(data.events) ? data.events : []
+    };
+  });
+}
+
+// ESPN scoreboard supplies NHL fixtures, live status and scores.
+async function getNhl() {
+  return cached("nhl-scoreboard", async () => {
+    const endpoint = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard?limit=1000";
+    const response = await fetch(endpoint);
+    if (!response.ok) throw new Error(`NHL data request failed (${response.status})`);
+    const data = await response.json();
+    return {
+      league: "NHL",
+      events: Array.isArray(data.events) ? data.events : [],
+      leagues: Array.isArray(data.leagues) ? data.leagues : []
+    };
+  });
+}
+
+// Scheduled world-title bouts; not every undercard bout.
+async function getBoxing() {
+  return cached("boxing-scheduled-title-bouts", async () => {
+    const endpoint = "https://openboxing.org/api/bouts/scheduled/index.json";
+    const response = await fetch(endpoint);
+    if (!response.ok) throw new Error(`Boxing data request failed (${response.status})`);
+    const data = await response.json();
+    const bouts = Array.isArray(data)
+      ? data
+      : (Array.isArray(data.bouts) ? data.bouts : []);
+    return {
+      league: "Boxing",
+      coverage: "Scheduled world-title bouts; not every undercard bout",
+      events: bouts
     };
   });
 }
@@ -124,18 +156,37 @@ const server = http.createServer(async (req, res) => {
     catch (err) { return send(res, 502, { error: err.message }); }
   }
 
+  if (url.pathname === "/api/nhl") {
+    try { return send(res, 200, await getNhl()); }
+    catch (err) { return send(res, 502, { error: err.message }); }
+  }
+
+  if (url.pathname === "/api/boxing") {
+    try { return send(res, 200, await getBoxing()); }
+    catch (err) { return send(res, 502, { error: err.message }); }
+  }
+
   let pathname;
   try { pathname = decodeURIComponent(url.pathname); }
   catch { return send(res, 400, { error: "Invalid URL path" }); }
+
   if (pathname === "/") pathname = "/index.html";
+
   const filePath = path.resolve(ROOT, "." + pathname);
+
   if (!filePath.startsWith(ROOT + path.sep) && filePath !== path.join(ROOT, "index.html")) {
     return send(res, 403, { error: "Forbidden" });
   }
+
   fs.readFile(filePath, (err, data) => {
     if (err) return send(res, 404, "File not found", "text/plain; charset=utf-8");
     const ext = path.extname(filePath).toLowerCase();
-    const types = { ".html":"text/html; charset=utf-8", ".css":"text/css; charset=utf-8", ".js":"text/javascript; charset=utf-8", ".json":"application/json; charset=utf-8" };
+    const types = {
+      ".html": "text/html; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".js": "text/javascript; charset=utf-8",
+      ".json": "application/json; charset=utf-8"
+    };
     res.writeHead(200, { "Content-Type": types[ext] || "application/octet-stream" });
     res.end(data);
   });
