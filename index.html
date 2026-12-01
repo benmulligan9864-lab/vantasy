@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>VIRTUAL FANTASY</title>
+  <title>VANTASY</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -24,7 +24,7 @@
     <div class="hero">
       <span class="tag">YOUR SPORTS FANTASY HUB</span>
       <h1>FOLLOW THE GAME.<br><span>CALL THE RESULT.</span></h1>
-      <p>Live fixtures, match information and predictions for AFL and US college football.</p>
+      <p>Live fixtures, match information and free fantasy predictions for AFL, NFL and US college football.</p>
       <button class="primary-btn" data-go="sports">EXPLORE MATCHES →</button>
     </div>
     <div class="stats">
@@ -41,6 +41,7 @@
     <div class="filters">
       <button class="filter-btn active" data-filter="All">All</button>
       <button class="filter-btn" data-filter="AFL">AFL</button>
+      <button class="filter-btn" data-filter="NFL">NFL</button>
       <button class="filter-btn" data-filter="College Football">College Football</button>
       <button class="filter-btn" data-filter="Live">Live now</button>
       <button class="filter-btn" data-filter="Upcoming">Upcoming</button>
@@ -70,8 +71,12 @@
       <p>Uses the public Squiggle fixture and score feed. No API key is needed.</p>
       <div id="afl-connection" class="connection good">AFL feed: ready to connect</div>
       <hr>
+      <h2>NFL</h2>
+      <p>Uses ESPN's public scoreboard data for NFL fixtures, game status and scores. No API key is needed.</p>
+      <div id="nfl-connection" class="connection warn">NFL feed: waiting to connect</div>
+      <hr>
       <h2>College football</h2>
-      <p>College Football Data requires a free API key. Get one from its official site, then paste it below.</p>
+      <p>College Football Data requires an API key. Enter it below if you already have one.</p>
       <label for="cfbd-key">College Football Data API key</label>
       <input id="cfbd-key" type="password" autocomplete="off" placeholder="Paste your API key">
       <div class="button-row"><button id="save-key" class="primary-btn">SAVE KEY</button><button id="clear-key" class="secondary-btn">CLEAR</button></div>
@@ -80,8 +85,8 @@
       <h2>Refresh</h2>
       <p>Scores and fixture lists refresh automatically. You can also refresh manually.</p>
       <button id="refresh-now" class="secondary-btn">REFRESH DATA NOW</button>
-      <p class="muted small">AFL score data is supplied by Squiggle through the local server. College football data is supplied by CFBD. Availability and update speed depend on those services.</p>
-      <p class="muted small">Important: keep this project running through the local server. Opening index.html directly will not connect to the data feeds.</p>
+      <p class="muted small">Data availability and update speed depend on the providers. Prediction estimates use available completed-game scoring data and are not guarantees.</p>
+      <p class="muted small">Keep the project running through the local server. Opening index.html directly will not connect to the data feeds.</p>
     </div>
   </section>
 </main>
@@ -92,7 +97,7 @@
   <div id="slip-items"></div>
   <button class="primary-btn full-btn" id="save-picks" disabled>SAVE PICKS</button>
   <p id="slip-message"></p>
-  <p class="small-note">No money, wagering or bookmaker odds. Probabilities are estimates, not guarantees.</p>
+  <p class="small-note">Free fantasy points only. No money, wagering or bookmaker odds. Percentages are estimates, not guarantees.</p>
 </aside>
 
 <div id="match-modal" class="modal" aria-hidden="true">
@@ -102,7 +107,7 @@
   </div>
 </div>
 
-<footer>VIRTUAL FANTASY · FREE SPORTS PREDICTION GAME</footer>
+<footer>VANTASY · FREE SPORTS PREDICTION GAME</footer>
 <script src="script.js"></script>
 </body>
 </html>

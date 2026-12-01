@@ -91,13 +91,46 @@ async function fetchCFBD() {
     });
   });
 }
+
+async function fetchNFL() {
+  const response = await fetch(`${API_BASE}/api/nfl?year=${SEASON}&seasontype=2`);
+  if (!response.ok) throw new Error(`NFL server returned HTTP ${response.status}`);
+  const payload = await response.json();
+  const list = Array.isArray(payload.events) ? payload.events : [];
+  return list.map(event => {
+    const comp = event.competitions?.[0] || {};
+    const competitors = comp.competitors || [];
+    const homeTeam = competitors.find(t => t.homeAway === "home") || competitors[0] || {};
+    const awayTeam = competitors.find(t => t.homeAway === "away") || competitors[1] || {};
+    const statusType = event.status?.type || {};
+    const rawStatus = `${statusType.name || ""} ${statusType.description || ""}`;
+    const status = normaliseStatus(rawStatus, statusType.completed ? 100 : 0);
+    const homeLines = (homeTeam.linescores || []).map(x => Number(x.value));
+    const awayLines = (awayTeam.linescores || []).map(x => Number(x.value));
+    return makeEvent({
+      id: `nfl-${event.id}`, sourceId: event.id, league: "NFL", sport: "NFL",
+      home: homeTeam.team?.displayName || homeTeam.team?.name || "Home team",
+      away: awayTeam.team?.displayName || awayTeam.team?.name || "Away team",
+      homeAbbr: homeTeam.team?.abbreviation || "",
+      awayAbbr: awayTeam.team?.abbreviation || "",
+      date: event.date, venue: comp.venue?.fullName || "Venue not listed",
+      round: event.week?.number ? `Week ${event.week.number}` : "NFL",
+      status, statusText: statusType.detail || statusType.description || statusOf({status}),
+      homeScore: homeTeam.score == null ? null : Number(homeTeam.score),
+      awayScore: awayTeam.score == null ? null : Number(awayTeam.score),
+      homeLines, awayLines, source: "ESPN"
+    });
+  });
+}
+
 function sortEvents(list) {
   const rank = {live:0,upcoming:1,finished:2};
   return list.sort((a,b) => (rank[a.status]-rank[b.status]) || (new Date(a.date||0)-new Date(b.date||0)));
 }
 async function refreshData() {
-  $("data-status").textContent = "Refreshing AFL and college football fixtures…";
+  $("data-status").textContent = "Refreshing AFL, NFL and college football fixtures…";
   $("afl-connection").textContent = "AFL feed: checking…";
+  if ($("nfl-connection")) $("nfl-connection").textContent = "NFL feed: checking…";
   try {
     const afl = await fetchAFL();
     events = events.filter(e => e.league !== "AFL").concat(afl);
@@ -107,6 +140,17 @@ async function refreshData() {
     $("afl-connection").textContent = `AFL feed: ${err.message}`;
     $("afl-connection").className = "connection warn";
   }
+
+  try {
+    const nfl = await fetchNFL();
+    events = events.filter(e => e.league !== "NFL").concat(nfl);
+    $("nfl-connection").textContent = `NFL feed: connected · ${nfl.length} fixtures`;
+    $("nfl-connection").className = "connection good";
+  } catch(err) {
+    $("nfl-connection").textContent = `NFL feed: ${err.message}`;
+    $("nfl-connection").className = "connection warn";
+  }
+
   if (cfbdKey) {
     try {
       const cfb = await fetchCFBD();
@@ -120,12 +164,10 @@ async function refreshData() {
   renderEvents(); renderSlip(); settlePredictions(); updateStats();
   const count = events.length;
   $("last-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
-  if (cfbdKey) {
-    const cfbCount = events.filter(e=>e.league==="College Football").length;
-    $("data-status").textContent = `Loaded ${count} fixtures · ${events.filter(e=>e.league==="AFL").length} AFL · ${cfbCount} college football. Refreshes every minute.`;
-  } else {
-    $("data-status").textContent = `Loaded ${events.filter(e=>e.league==="AFL").length} AFL fixtures for ${SEASON}. Add a College Football Data API key in Data settings to load college football. If the AFL list is empty, check that the local server is running.`;
-  }
+  const aflCount = events.filter(e=>e.league==="AFL").length;
+  const nflCount = events.filter(e=>e.league==="NFL").length;
+  const cfbCount = events.filter(e=>e.league==="College Football").length;
+  $("data-status").textContent = `Loaded ${aflCount} AFL · ${nflCount} NFL · ${cfbCount} college football fixtures. Refreshes every minute.`;
 }
 function displayDate(date) {
   if (!date) return "Date not listed";
@@ -146,7 +188,7 @@ function cardHTML(e) {
 function visibleEvents() {
   return events.filter(e => {
     if (currentFilter==="All") return true;
-    if (["AFL","College Football"].includes(currentFilter)) return e.league===currentFilter;
+    if (["AFL","NFL","College Football"].includes(currentFilter)) return e.league===currentFilter;
     return e.status===({Live:"live",Upcoming:"upcoming",Finished:"finished"}[currentFilter]);
   });
 }
@@ -158,10 +200,49 @@ function renderEvents() {
   $("sports-events").innerHTML = list.length ? list.map(cardHTML).join("") : `<div class="empty-state">No matches in this filter. Try another filter or refresh the data.</div>`;
 }
 function estimateProbabilities(e) {
-  // Transparent baseline estimate only; not bookmaker odds or a predictive model.
-  if (e.homeScore != null && e.awayScore != null && e.status !== "upcoming") return null;
-  return [50,50];
+  if (e.league !== "NFL") return null;
+  if (e.status !== "upcoming" && e.homeScore != null && e.awayScore != null) return null;
+
+  // Build a simple baseline from completed NFL games currently loaded.
+  // This is deliberately labelled as an estimate, not a betting price.
+  const finals = events.filter(x => x.league === "NFL" && x.status === "finished" &&
+    Number.isFinite(x.homeScore) && Number.isFinite(x.awayScore));
+  const teamStats = name => {
+    const games = finals.filter(x => x.home === name || x.away === name);
+    if (!games.length) return { scored: 21, allowed: 21, winPct: 0.5, n: 0 };
+    let scored = 0, allowed = 0, wins = 0;
+    games.forEach(g => {
+      const isHome = g.home === name;
+      const own = isHome ? g.homeScore : g.awayScore;
+      const opp = isHome ? g.awayScore : g.homeScore;
+      scored += own; allowed += opp;
+      if (own > opp) wins++;
+    });
+    return { scored: scored / games.length, allowed: allowed / games.length,
+      winPct: wins / games.length, n: games.length };
+  };
+  const h = teamStats(e.home), a = teamStats(e.away);
+  const homeStrength = (h.scored - h.allowed) + (h.winPct - 0.5) * 12 + 2;
+  const awayStrength = (a.scored - a.allowed) + (a.winPct - 0.5) * 12;
+  const diff = (h.n === 0 && a.n === 0) ? 0 : homeStrength - awayStrength;
+  const homeWin = Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-diff / 10)))));
+  const awayWin = 100 - homeWin;
+  const avgTotal = (h.scored + a.scored + h.allowed + a.allowed) / 2;
+  const pctOver = line => Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-(avgTotal-line) / 8)))));
+  const pctHome20 = Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-(h.scored-20) / 5)))));
+  const pctAway20 = Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-(a.scored-20) / 5)))));
+  const pctHome30 = Math.max(3, Math.min(90, Math.round(100 / (1 + Math.exp(-(h.scored-30) / 6)))));
+  const pctAway30 = Math.max(3, Math.min(90, Math.round(100 / (1 + Math.exp(-(a.scored-30) / 6)))));
+  const both20 = Math.max(3, Math.min(95, Math.round(pctHome20 * pctAway20 / 100)));
+  const either30 = Math.max(3, Math.min(95, Math.round(100 - (100-pctHome30)*(100-pctAway30)/100)));
+  return {
+    homeWin, awayWin, over35: pctOver(35), over42: pctOver(42),
+    over49: pctOver(49), over55: pctOver(55),
+    home20: pctHome20, away20: pctAway20, either30, both20,
+    sample: Math.min(h.n, a.n), avgTotal: Math.round(avgTotal)
+  };
 }
+
 function detailHTML(e) {
   const probs = estimateProbabilities(e);
   const score = e.status==="upcoming" ? "VS" : `${e.homeScore ?? "–"} – ${e.awayScore ?? "–"}`;
@@ -171,7 +252,18 @@ function detailHTML(e) {
     <div class="detail-score">${score}</div>
     <p class="muted" style="text-align:center">${displayDate(e.date)} · ${safe(e.venue || "Venue not listed")} · ${safe(e.statusText || statusOf(e))}</p>
     ${e.league==="AFL" && e.scoreDetail ? `<p class="muted" style="text-align:center;margin-top:8px">Goals.behinds: ${safe(e.scoreDetail)}</p>`:""}
-    ${probs ? `<h2 style="margin-top:25px">ROUGH OUTCOME ESTIMATE</h2><div class="probability"><div class="prob-item">${safe(e.home)}<strong>50%</strong></div><div class="prob-item">${safe(e.away)}<strong>50%</strong></div></div><p class="muted">Neutral starting estimate only, not a bookmaker price or a researched prediction. It does not guarantee an outcome.</p>`:""}
+    ${probs ? `<h2 style="margin-top:25px">NFL GAME ESTIMATES</h2>
+      <p class="muted">Statistical baseline calculated from completed games loaded for this season. These are estimates, not guarantees. Sample: ${probs.sample} games per team where available.</p>
+      <div class="estimate-grid">
+        ${[
+          ["Home team to win",probs.homeWin],["Away team to win",probs.awayWin],
+          ["Total points over 35",probs.over35],["Total points over 42",probs.over42],
+          ["Total points over 49",probs.over49],["Total points over 55",probs.over55],
+          [`${e.home} scores 20+`,probs.home20],[`${e.away} scores 20+`,probs.away20],
+          ["Either team scores 30+",probs.either30],["Both teams score 20+",probs.both20]
+        ].map(([label,pct])=>`<div class="estimate-card"><span>${safe(label)}</span><strong>${pct}%</strong><div class="estimate-track"><i style="width:${pct}%"></i></div></div>`).join("")}
+      </div>
+      <p class="muted small">Model inputs: season scoring averages and win records from completed games currently loaded. Early-season or missing data can make estimates less reliable. Player-level estimates are not shown until verified player statistics are available.</p>`:""}
     <div class="detail-grid">
       <div class="detail-box"><h3>STARTING LINEUPS & SUBSTITUTES</h3><p>These live score feeds do not provide confirmed starting lineups and substitutes for every match. No players are being invented. Check the team's official match-day team sheet for confirmed selections.</p></div>
       <div class="detail-box"><h3>PLAYER STATISTICS</h3><p>${e.status==="finished" ? "Game-level player statistics may be available from the college football data provider. AFL player-level stats are not supplied by the basic Squiggle feed." : "Player statistics will appear only when the connected provider publishes them. Live player-by-player stats are not included in the basic AFL feed."}</p></div>
@@ -183,7 +275,7 @@ function detailHTML(e) {
         <option value="winner">Match winner</option>
         <option value="exact">Exact final score</option>
         <option value="margin">Winning margin</option>
-        <option value="total">Combined score total</option>
+        <option value="total">Combined score total</option>${e.league==="NFL" ? `<option value="market">NFL game prediction (10 markets)</option>` : ""}
       </select>
       <div id="prediction-fields"><label for="pick-winner">Who will win?</label><select id="pick-winner"><option value="${safe(e.home)}">${safe(e.home)}</option><option value="${safe(e.away)}">${safe(e.away)}</option>${e.league==="AFL" ? "" : ""}</select></div>
       <button class="primary-btn" id="add-prediction" ${e.status==="finished"?"disabled":""}>ADD TO MY PICKS</button>
@@ -206,6 +298,17 @@ function renderPredictionFields() {
   if(type==="exact") $("prediction-fields").innerHTML=`<label>Predicted ${safe(e.home)} score</label><input id="pick-home" type="number" min="0" max="300" placeholder="Home score"><label>Predicted ${safe(e.away)} score</label><input id="pick-away" type="number" min="0" max="300" placeholder="Away score">`;
   if(type==="margin") $("prediction-fields").innerHTML=`<label>Predicted winning margin (points)</label><input id="pick-margin" type="number" min="1" max="200" placeholder="e.g. 12"><label>Predicted winner</label><select id="pick-winner"><option value="${safe(e.home)}">${safe(e.home)}</option><option value="${safe(e.away)}">${safe(e.away)}</option></select>`;
   if(type==="total") $("prediction-fields").innerHTML=`<label>Predicted combined score</label><input id="pick-total" type="number" min="0" max="500" placeholder="e.g. 165">`;
+  if(type==="market") {
+    const probs = estimateProbabilities(e) || {};
+    const markets = [
+      ["homeWin",`${e.home} wins`,probs.homeWin],["awayWin",`${e.away} wins`,probs.awayWin],
+      ["over35","Game total over 35 points",probs.over35],["over42","Game total over 42 points",probs.over42],
+      ["over49","Game total over 49 points",probs.over49],["over55","Game total over 55 points",probs.over55],
+      ["home20",`${e.home} scores 20+`,probs.home20],["away20",`${e.away} scores 20+`,probs.away20],
+      ["either30","Either team scores 30+",probs.either30],["both20","Both teams score 20+",probs.both20]
+    ];
+    $("prediction-fields").innerHTML=`<label for="pick-market">Choose a game prediction</label><select id="pick-market">${markets.map(([id,label,pct])=>`<option value="${id}">${safe(label)} · ${pct ?? "—"}% estimate</option>`).join("")}</select><label for="pick-market-choice">Your pick</label><select id="pick-market-choice"><option value="yes">Yes, it happens</option><option value="no">No, it doesn't happen</option></select>`;
+  }
 }
 function addPrediction() {
   const e=activeEvent, type=$("prediction-type").value;
@@ -215,6 +318,12 @@ function addPrediction() {
   if(type==="exact") {value.home=Number($("pick-home").value);value.away=Number($("pick-away").value);if($("pick-home").value===""||$("pick-away").value==="")return;label=`Exact score: ${value.home}–${value.away}`;}
   if(type==="margin") {value.margin=Number($("pick-margin").value);value.winner=$("pick-winner").value;if(!value.margin)return;label=`${value.winner} by ${value.margin}`;}
   if(type==="total") {value.total=Number($("pick-total").value);if($("pick-total").value==="")return;label=`Total score: ${value.total}`;}
+  if(type==="market") {
+    value.market=$("pick-market").value;
+    value.choice=$("pick-market-choice").value;
+    const marketNames={homeWin:`${e.home} wins`,awayWin:`${e.away} wins`,over35:"Game total over 35",over42:"Game total over 42",over49:"Game total over 49",over55:"Game total over 55",home20:`${e.home} scores 20+`,away20:`${e.away} scores 20+`,either30:"Either team scores 30+",both20:"Both teams score 20+"};
+    label=`${marketNames[value.market]}: ${value.choice.toUpperCase()}`;
+  }
   predictions.push({id:`p-${Date.now()}-${Math.random().toString(16).slice(2)}`,eventId:e.id,match:e.title,league:e.league,type,value,label,result:"Pending",earned:0});
   persist();renderSlip();renderPredictions();updateStats();
   $("slip-message").textContent="Prediction saved to My Picks.";
@@ -231,6 +340,19 @@ function settlePredictions() {
     if(p.type==="exact"){correct=p.value.home===e.homeScore&&p.value.away===e.awayScore;award=8;}
     if(p.type==="margin"){const actualMargin=Math.abs(e.homeScore-e.awayScore);correct=p.value.winner===actualWinner&&p.value.margin===actualMargin;award=5;}
     if(p.type==="total"){correct=p.value.total===e.homeScore+e.awayScore;award=4;}
+    if(p.type==="market") {
+      const total=e.homeScore+e.awayScore;
+      const outcomes={
+        homeWin:e.homeScore>e.awayScore,
+        awayWin:e.awayScore>e.homeScore,
+        over35:total>35, over42:total>42, over49:total>49, over55:total>55,
+        home20:e.homeScore>=20, away20:e.awayScore>=20,
+        either30:e.homeScore>=30||e.awayScore>=30,
+        both20:e.homeScore>=20&&e.awayScore>=20
+      };
+      correct=outcomes[p.value.market] === (p.value.choice==="yes");
+      award=2;
+    }
     p.result=correct?"Correct":"Incorrect";p.earned=correct?award:0;points+=p.earned;changed=true;
   });
   if(changed){persist();renderPredictions();updateStats();}

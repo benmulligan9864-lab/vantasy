@@ -1,30 +1,18 @@
-VIRTUAL FANTASY — FIXED LOCAL VERSION
+VANTASY NFL UPDATE
 
-WHY THE MATCH LIST WAS EMPTY
-The previous version asked the browser to fetch Squiggle directly. Squiggle's current API rules say websites should fetch data from their own server, and its API may refuse browser-referrer requests. This version adds a tiny local Node.js server that fetches AFL data and caches it for 60 seconds.
-
-FILES
+This package contains replacement files for:
+- server.js
+- script.js
 - index.html
 - style.css
-- script.js
-- server.js
 
-START IT
-1. Install Node.js 18 or newer if it is not already installed.
-2. Put all four files in the same folder.
-3. Open that folder in VS Code.
-4. In VS Code choose Terminal > New Terminal.
-5. Type: node server.js
-6. Leave that terminal running.
-7. Open http://localhost:3000 in Chrome.
+IMPORTANT:
+1. Make a copy/backup of your current project folder first.
+2. Replace the four matching files in your Vantasy project with these files.
+3. Keep package.json as it is.
+4. Run locally and test /api/health, /api/nfl?year=2026&seasontype=2, then the website.
+5. The NFL percentages are a simple baseline based on completed games loaded for the season. They are not guarantees and are not bookmaker odds.
+6. Player estimates are intentionally not shown yet because the scoreboard feed used here does not provide enough verified player-level data.
+7. NFL Match Centre shows ten game-level estimate categories. You can select one of those ten markets as a Yes/No fantasy prediction; correct picks earn 2 fantasy points when the final score is available. Existing winner, exact score, margin and total picks remain available.
 
-IMPORTANT
-Do not double-click index.html. Open http://localhost:3000 instead.
-The AFL feed is cached for one minute to avoid repeatedly requesting the same data.
-At times when the AFL season has ended, the home page will show the latest completed matches rather than a blank page. The Matches page shows all fixtures returned for the current year.
-
-COLLEGE FOOTBALL
-The College Football tab needs a CFBD API key. Enter it in Data settings. The key is kept in your browser's local storage and sent to your local server only when you request college football data. Do not publish or share the key.
-
-If no games appear, visit http://localhost:3000/api/health first. It should show:
-{"ok":true,"message":"Virtual Fantasy server is running"}
+If the NFL feed returns an error, do not delete the working AFL code; send the error message for troubleshooting.
