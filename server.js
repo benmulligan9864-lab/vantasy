@@ -40,10 +40,22 @@ async function getAfl(year) {
     ]);
     if (!gamesResponse.ok) throw new Error(`Squiggle games request failed (${gamesResponse.status})`);
     if (!teamsResponse.ok) throw new Error(`Squiggle teams request failed (${teamsResponse.status})`);
-    const [games, teams] = await Promise.all([gamesResponse.json(), teamsResponse.json()]);
-    return { games: Array.isArray(games) ? games : [], teams: Array.isArray(teams) ? teams : [] };
-  });
-}
+    
+const [gamesData, teamsData] = await Promise.all([
+  gamesResponse.json(),
+  teamsResponse.json()
+]);
+
+const games = Array.isArray(gamesData)
+  ? gamesData
+  : (gamesData?.games || []);
+
+const teams = Array.isArray(teamsData)
+  ? teamsData
+  : (teamsData?.teams || []);
+
+return { games, teams };
+
 
 async function getCollegeFootball(year, apiKey) {
   if (!apiKey) throw new Error("Missing College Football Data API key");
