@@ -32,7 +32,7 @@ async function getAfl(year) {
   return cached(`afl-${year}`, async () => {
     const headers = {
       "Accept": "application/json",
-      "User-Agent": "Vantasy/1.0 (contact: YOUR_PROJECT_EMAIL)"
+      "User-Agent": "Vantasy/1.0 (contact:vantasy3478@gmail.com)"
     };
 
     const base = "https://api.squiggle.com.au/?q=";
