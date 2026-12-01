@@ -31,7 +31,7 @@ async function getAfl(year) {
   return cached(`afl-${year}`, async () => {
     const headers = {
       "Accept": "application/json",
-      "User-Agent": "VirtualFantasyLocalApp/1.0 (personal development project)"
+      "User-Agent": "VirtualFantasyLocalApp/1.0 (contact:benmulligan9864@gmail.com)"
     };
     const base = "https://api.squiggle.com.au/?q=";
     const [gamesResponse, teamsResponse] = await Promise.all([
