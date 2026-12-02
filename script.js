@@ -153,7 +153,34 @@ async function fetchNHL() {
     });
   });
 }
+function getBoxerRecord(boxer) {
+  if (!boxer || typeof boxer !== "object") return null;
 
+  const raw = boxer.record || boxer.proRecord || boxer.professionalRecord;
+
+  if (typeof raw === "string") {
+    const match = raw.match(/(\d+)\s*[-–]\s*(\d+)(?:\s*[-–]\s*(\d+))?/);
+    if (match) {
+      return {
+        wins: Number(match[1]),
+        losses: Number(match[2]),
+        draws: Number(match[3] || 0)
+      };
+    }
+  }
+
+  const record = typeof raw === "object" && raw ? raw : boxer;
+  const wins = Number(record.wins);
+  const losses = Number(record.losses);
+
+  if (!Number.isFinite(wins) || !Number.isFinite(losses)) return null;
+
+  return {
+    wins,
+    losses,
+    draws: Number(record.draws || 0)
+  };
+}
 async function fetchBoxing() {
   const response = await fetch(`${API_BASE}/api/boxing`);
   if (!response.ok) throw new Error(`Boxing server returned HTTP ${response.status}`);
@@ -178,8 +205,10 @@ async function fetchBoxing() {
       id: `boxing-${bout.boutId || bout.id || index}`,
       sourceId: bout.boutId || bout.id || index,
       league: "Boxing", sport: "Boxing",
-      home, away, date: boutDate, venue,
-      round: bout.weight || bout.weightClass || "World-title bout",
+              home, away, date: boutDate, venue,
+        homeRecord: getBoxerRecord(boxerA),
+        awayRecord: getBoxerRecord(boxerB),
+        round: bout.weight || bout.weightClass || "World-title bout",
       status, statusText: rawStatus,
       homeScore: null, awayScore: null,
       source: "Open Boxing",
@@ -298,27 +327,166 @@ function renderEvents() {
   $("sports-events").innerHTML = list.length ? list.map(cardHTML).join("") : `<div class="empty-state">No matches in this filter. Try another filter or refresh the data.</div>`;
 }
 function estimateProbabilities(e) {
-  if (e.league !== "NFL") return null;
   if (e.status !== "upcoming" && e.homeScore != null && e.awayScore != null) return null;
 
-  // Build a simple baseline from completed NFL games currently loaded.
-  // This is deliberately labelled as an estimate, not a betting price.
-  const finals = events.filter(x => x.league === "NFL" && x.status === "finished" &&
-    Number.isFinite(x.homeScore) && Number.isFinite(x.awayScore));
-  const teamStats = name => {
-    const games = finals.filter(x => x.home === name || x.away === name);
-    if (!games.length) return { scored: 21, allowed: 21, winPct: 0.5, n: 0 };
-    let scored = 0, allowed = 0, wins = 0;
-    games.forEach(g => {
-      const isHome = g.home === name;
-      const own = isHome ? g.homeScore : g.awayScore;
-      const opp = isHome ? g.awayScore : g.homeScore;
-      scored += own; allowed += opp;
-      if (own > opp) wins++;
-    });
+  // NFL estimates
+  if (e.league === "NFL") {
+    const finals = events.filter(x => x.league === "NFL" && x.status === "finished" &&
+      Number.isFinite(x.homeScore) && Number.isFinite(x.awayScore));
+
+    const teamStats = name => {
+      const games = finals.filter(x => x.home === name || x.away === name);
+      if (!games.length) return { scored: 21, allowed: 21, winPct: 0.5, n: 0 };
+
+      let scored = 0, allowed = 0, wins = 0;
+      games.forEach(g => {
+        const isHome = g.home === name;
+        const own = isHome ? g.homeScore : g.awayScore;
+        const opp = isHome ? g.awayScore : g.homeScore;
+        scored += own;
+        allowed += opp;
+        if (own > opp) wins++;
+      });
+
+      return {
+        scored: scored / games.length,
+        allowed: allowed / games.length,
+        winPct: wins / games.length,
+        n: games.length
+      };
+    };
+
+    const h = teamStats(e.home);
+    const a = teamStats(e.away);
+    const homeStrength = (h.scored - h.allowed) + (h.winPct - 0.5) * 12 + 2;
+    const awayStrength = (a.scored - a.allowed) + (a.winPct - 0.5) * 12;
+    const diff = (h.n === 0 && a.n === 0) ? 0 : homeStrength - awayStrength;
+
+    const homeWin = Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-diff / 10)))));
+    const awayWin = 100 - homeWin;
+    const avgTotal = (h.scored + a.scored + h.allowed + a.allowed) / 2;
+
+    const pctOver = line => Math.max(5, Math.min(95,
+      Math.round(100 / (1 + Math.exp(-(avgTotal - line) / 8)))));
+
+    const pctHome20 = Math.max(5, Math.min(95,
+      Math.round(100 / (1 + Math.exp(-(h.scored - 20) / 5)))));
+    const pctAway20 = Math.max(5, Math.min(95,
+      Math.round(100 / (1 + Math.exp(-(a.scored - 20) / 5)))));
+    const pctHome30 = Math.max(3, Math.min(90,
+      Math.round(100 / (1 + Math.exp(-(h.scored - 30) / 6)))));
+    const pctAway30 = Math.max(3, Math.min(90,
+      Math.round(100 / (1 + Math.exp(-(a.scored - 30) / 6)))));
+    const both20 = Math.max(3, Math.min(95, Math.round(pctHome20 * pctAway20 / 100)));
+    const either30 = Math.max(3, Math.min(95,
+      Math.round(100 - (100 - pctHome30) * (100 - pctAway30) / 100)));
+
+    return {
+      homeWin, awayWin,
+      over35: pctOver(35), over42: pctOver(42),
+      over49: pctOver(49), over55: pctOver(55),
+      home20: pctHome20, away20: pctAway20,
+      either30, both20,
+      sample: Math.min(h.n, a.n),
+      avgTotal: Math.round(avgTotal),
+      title: "NFL GAME ESTIMATES",
+      description: `Statistical estimates based on completed games loaded. Sample: ${h.n} games for the home team and ${a.n} for the away team. These are estimates, not guarantees.`,
+      items: [
+        ["Home team to win", homeWin],
+        ["Away team to win", awayWin],
+        ["Total points over 35", pctOver(35)],
+        ["Total points over 42", pctOver(42)],
+        ["Total points over 49", pctOver(49)],
+        ["Total points over 55", pctOver(55)],
+        [`${e.home} scores 20+`, pctHome20],
+        [`${e.away} scores 20+`, pctAway20],
+        ["Either team scores 30+", either30],
+        ["Both teams score 20+", both20]
+      ]
+    };
+  }
+
+  // NHL estimates
+  if (e.league === "NHL") {
+    const finals = events.filter(x => x.league === "NHL" && x.status === "finished" &&
+      Number.isFinite(x.homeScore) && Number.isFinite(x.awayScore));
+
+    const teamStats = name => {
+      const games = finals.filter(x => x.home === name || x.away === name);
+      if (!games.length) return null;
+
+      let goalDiff = 0, wins = 0;
+      games.forEach(g => {
+        const isHome = g.home === name;
+        const own = isHome ? g.homeScore : g.awayScore;
+        const opp = isHome ? g.awayScore : g.homeScore;
+        goalDiff += own - opp;
+        if (own > opp) wins++;
+      });
+
+      return {
+        averageGoalDiff: goalDiff / games.length,
+        winPct: wins / games.length,
+        n: games.length
+      };
+    };
+
+    const h = teamStats(e.home);
+    const a = teamStats(e.away);
+    if (!h || !a) return null;
+
+    const diff = (h.averageGoalDiff - a.averageGoalDiff) +
+      (h.winPct - a.winPct) * 2 + 0.25;
+    const homeWin = Math.max(5, Math.min(95,
+      Math.round(100 / (1 + Math.exp(-diff / 1.5)))));
+    const awayWin = 100 - homeWin;
+
+    return {
+      homeWin,
+      awayWin,
+      title: "NHL GAME ESTIMATES",
+      description: `Based on completed games currently loaded: ${h.n} for the home team and ${a.n} for the away team. These are estimates, not guarantees.`,
+      items: [
+        ["Home team to win", homeWin],
+        ["Away team to win", awayWin]
+      ]
+    };
+  }
+
+  // Boxing estimates
+  if (e.league === "Boxing") {
+    const h = e.homeRecord;
+    const a = e.awayRecord;
+    if (!h || !a) return null;
+
+    const homeBouts = h.wins + h.losses + h.draws;
+    const awayBouts = a.wins + a.losses + a.draws;
+    if (homeBouts === 0 || awayBouts === 0) return null;
+
+    const homeRate = (h.wins + h.draws * 0.5) / homeBouts;
+    const awayRate = (a.wins + a.draws * 0.5) / awayBouts;
+
+    const homeWin = Math.max(15, Math.min(85,
+      Math.round(100 / (1 + Math.exp(-((homeRate - awayRate) / 0.16))))));
+    const awayWin = 100 - homeWin;
+
+    return {
+      homeWin,
+      awayWin,
+      title: "BOXING FIGHT ESTIMATES",
+      description: `Record-only estimates. ${e.home}: ${h.wins}-${h.losses}-${h.draws}. ${e.away}: ${a.wins}-${a.losses}-${a.draws}. Opponent strength and other factors are not included.`,
+      items: [
+        [`${e.home} to win`, homeWin],
+        [`${e.away} to win`, awayWin]
+      ]
+    };
+  }
+
+  return null;
+}
     return { scored: scored / games.length, allowed: allowed / games.length,
       winPct: wins / games.length, n: games.length };
-  };
+  {;
   const h = teamStats(e.home), a = teamStats(e.away);
   const homeStrength = (h.scored - h.allowed) + (h.winPct - 0.5) * 12 + 2;
   const awayStrength = (a.scored - a.allowed) + (a.winPct - 0.5) * 12;
@@ -352,18 +520,11 @@ function detailHTML(e) {
     ${e.league==="AFL" && e.scoreDetail ? `<p class="muted" style="text-align:center;margin-top:8px">Goals.behinds: ${safe(e.scoreDetail)}</p>`:""}
     ${e.league==="Boxing" && e.titles ? `<p class="muted" style="text-align:center;margin-top:8px">${safe(e.titles)}</p>`:""}
     ${e.league==="Boxing" && e.boutResult ? `<p class="muted" style="text-align:center;margin-top:8px">Result: ${safe(e.boutResult)}</p>`:""}
-    ${probs ? `<h2 style="margin-top:25px">NFL GAME ESTIMATES</h2>
-      <p class="muted">Statistical baseline calculated from completed games loaded for this season. These are estimates, not guarantees. Sample: ${probs.sample} games per team where available.</p>
+    ${probs ? `<h2 style="margin-top:25px">${safe(probs.title)}</h2>
+      <p class="muted">${safe(probs.description)}</p>
       <div class="estimate-grid">
-        ${[
-          ["Home team to win",probs.homeWin],["Away team to win",probs.awayWin],
-          ["Total points over 35",probs.over35],["Total points over 42",probs.over42],
-          ["Total points over 49",probs.over49],["Total points over 55",probs.over55],
-          [`${e.home} scores 20+`,probs.home20],[`${e.away} scores 20+`,probs.away20],
-          ["Either team scores 30+",probs.either30],["Both teams score 20+",probs.both20]
-        ].map(([label,pct])=>`<div class="estimate-card"><span>${safe(label)}</span><strong>${pct}%</strong><div class="estimate-track"><i style="width:${pct}%"></i></div></div>`).join("")}
-      </div>
-      <p class="muted small">Model inputs: season scoring averages and win records from completed games currently loaded. Early-season or missing data can make estimates less reliable. Player-level estimates are not shown until verified player statistics are available.</p>`:""}
+        ${probs.items.map(([label,pct])=>`<div class="estimate-card"><span>${safe(label)}</span><strong>${pct}%</strong><div class="estimate-track"><i style="width:${pct}%"></i></div></div>`).join("")}
+      </div>`:""}
     <div class="detail-grid">
       <div class="detail-box"><h3>STARTING LINEUPS & SUBSTITUTES</h3><p>These live score feeds do not provide confirmed starting lineups and substitutes for every match. No players are being invented. Check the team's official match-day team sheet for confirmed selections.</p></div>
       <div class="detail-box"><h3>PLAYER STATISTICS</h3><p>${e.league==="Boxing" ? "The scheduled-bout feed lists fighters and event details; it does not provide full fighter statistics." : e.league==="NHL" ? "The connected NHL scoreboard provides team scores and match status; detailed player statistics are not included in this feed." : e.status==="finished" ? "Game-level player statistics may be available from the college football data provider. AFL player-level stats are not supplied by the basic Squiggle feed." : "Player statistics will appear only when the connected provider publishes them. Live player-by-player stats are not included in the basic AFL feed."}</p></div>
