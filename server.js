@@ -1,195 +1,493 @@
-// VANTASY server
-// Requires Node.js 18 or newer. No npm packages needed.
+// VANTASY server. Requires Node.js 18 or newer. No npm packages needed.
+// Accounts, picks, leagues and the leaderboard are stored in DATA_DIR/db.json.
+"use strict";
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
+const Model = require("./model.js");
 
 const PORT = process.env.PORT || 3000;
 const ROOT = __dirname;
-const cache = new Map();
+const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, "data");
+const DB_FILE = path.join(DATA_DIR, "db.json");
+const CFBD_KEY = process.env.CFBD_API_KEY || "";      // optional: enables college football
+const TRUST_PROXY = process.env.TRUST_PROXY === "1";   // set to 1 when hosted behind a proxy
 const CACHE_MS = 60 * 1000;
+const START_CREDITS = 1000, MIN_STAKE = 1, MAX_STAKE = 250, SESSION_MS = 30 * 864e5, VOID_AFTER_MS = 7 * 864e5;
+const ESPN = "https://site.api.espn.com/apis/site/v2/sports/";
+const ESPN_PATH = { NFL: "football/nfl", NHL: "hockey/nhl", "College Football": "football/college-football", AFL: "australian-football/afl" };
 
-function send(res, status, data, contentType = "application/json; charset=utf-8") {
-  res.writeHead(status, {
-    "Content-Type": contentType,
-    "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*"
-  });
+class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+
+// ---------- database (small JSON file, written atomically) ----------
+let db = { users: {}, names: {}, sessions: {}, picks: [], leagues: [] };
+function loadDb() {
+  try { db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, "utf8"))); }
+  catch (e) { if (e.code !== "ENOENT") throw e; }
+}
+function saveDb() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(DB_FILE + ".tmp", JSON.stringify(db));
+  fs.renameSync(DB_FILE + ".tmp", DB_FILE);
+}
+const round2 = n => Math.round(n * 100) / 100;
+
+// ---------- http helpers ----------
+const SECURITY = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "same-origin",
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'"
+};
+function send(res, status, data, type = "application/json; charset=utf-8", extra = {}) {
+  res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", ...SECURITY, ...extra });
   res.end(typeof data === "string" ? data : JSON.stringify(data));
 }
+function clientIp(req) {
+  if (TRUST_PROXY) { const f = req.headers["x-forwarded-for"]; if (f) return String(f).split(",")[0].trim(); }
+  return req.socket.remoteAddress || "unknown";
+}
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    if (!String(req.headers["content-type"] || "").includes("application/json")) return reject(new HttpError(415, "Send JSON."));
+    let size = 0; const chunks = [];
+    req.on("data", c => { size += c.length; if (size > 20000) { reject(new HttpError(413, "Request too large.")); req.destroy(); } else chunks.push(c); });
+    req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString() || "{}")); } catch { reject(new HttpError(400, "Invalid JSON.")); } });
+    req.on("error", () => reject(new HttpError(400, "Request failed.")));
+  });
+}
+function cookies(req) {
+  const out = {};
+  String(req.headers.cookie || "").split(";").forEach(p => { const i = p.indexOf("="); if (i > 0) out[p.slice(0, i).trim()] = p.slice(i + 1).trim(); });
+  return out;
+}
+const hits = new Map();
+function rateLimit(ip, max = 15, windowMs = 10 * 60 * 1000) {
+  const now = Date.now(), list = (hits.get(ip) || []).filter(t => now - t < windowMs);
+  list.push(now); hits.set(ip, list);
+  if (list.length > max) throw new HttpError(429, "Too many attempts. Wait a few minutes and try again.");
+}
+setInterval(() => { const now = Date.now(); for (const [k, v] of hits) if (!v.some(t => now - t < 600000)) hits.delete(k); }, 600000).unref();
 
-async function cached(key, fetcher) {
-  const now = Date.now();
-  const saved = cache.get(key);
-  if (saved && now - saved.time < CACHE_MS) return saved.value;
-  const value = await fetcher();
-  cache.set(key, { time: now, value });
-  return value;
+// ---------- accounts ----------
+const scrypt = (pw, salt) => new Promise((ok, no) => crypto.scrypt(pw, salt, 64, (e, k) => e ? no(e) : ok(k)));
+const sha = s => crypto.createHash("sha256").update(s).digest("hex");
+async function sessionUser(req) {
+  const token = cookies(req).vsid;
+  if (!token) return null;
+  const s = db.sessions[sha(token)];
+  if (!s || s.expires < Date.now()) { if (s) { delete db.sessions[sha(token)]; saveDb(); } return null; }
+  return db.users[s.userId] || null;
+}
+function startSession(req, res, user, status, body) {
+  const token = crypto.randomBytes(32).toString("hex");
+  db.sessions[sha(token)] = { userId: user.id, expires: Date.now() + SESSION_MS };
+  saveDb();
+  const secure = (req.headers["x-forwarded-proto"] === "https" || process.env.COOKIE_SECURE === "1") ? "; Secure" : "";
+  send(res, status, body, undefined, { "Set-Cookie": `vsid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MS / 1000}${secure}` });
+}
+function pendingStakes() {
+  const m = {};
+  db.picks.forEach(p => { if (p.status === "pending") m[p.userId] = (m[p.userId] || 0) + p.stake; });
+  return m;
+}
+function publicUser(u, pend = pendingStakes()) {
+  return { id: u.id, username: u.username, credits: round2(u.credits), total: round2(u.credits + (pend[u.id] || 0)) };
+}
+function board(userIds) {
+  const pend = pendingStakes(), stats = {};
+  db.picks.forEach(p => { const s = stats[p.userId] || (stats[p.userId] = { picks: 0, won: 0 }); s.picks++; if (p.status === "won") s.won++; });
+  return userIds.map(id => db.users[id]).filter(Boolean)
+    .map(u => ({ username: u.username, total: round2(u.credits + (pend[u.id] || 0)), credits: round2(u.credits), picks: (stats[u.id] || {}).picks || 0, won: (stats[u.id] || {}).won || 0, id: u.id }))
+    .sort((a, b) => b.total - a.total || a.username.localeCompare(b.username))
+    .map((r, i) => ({ ...r, rank: i + 1 }));
 }
 
-async function getAfl(year) {
-  return cached(`afl-${year}`, async () => {
-    const headers = {
-      "Accept": "application/json",
-      "User-Agent": "VirtualFantasyLocalApp/1.0 (personal development project)"
+// ---------- sports data ----------
+async function fetchJson(url, headers = {}) {
+  const r = await fetch(url, { headers: { Accept: "application/json", ...headers }, signal: AbortSignal.timeout(12000) });
+  if (!r.ok) throw new Error(`${new URL(url).hostname} returned HTTP ${r.status}`);
+  return r.json();
+}
+const num = v => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) ? null : Number(v);
+function normaliseStatus(raw, complete) {
+  const s = String(raw || "").toLowerCase();
+  if (s.includes("final") || s.includes("complete") || Number(complete) >= 100) return "finished";
+  if (s.includes("progress") || s.includes("quarter") || s.includes("half") || s.includes("live") || (Number(complete) > 0 && Number(complete) < 100)) return "live";
+  return "upcoming";
+}
+function espnEvent(league, ev) {
+  const comp = ev.competitions?.[0] || {}, cs = comp.competitors || [];
+  const h = cs.find(t => t.homeAway === "home") || cs[0] || {}, a = cs.find(t => t.homeAway === "away") || cs[1] || {};
+  const st = ev.status?.type || {};
+  const status = st.state === "post" ? "finished" : st.state === "in" ? "live" : st.state === "pre" ? "upcoming"
+    : normaliseStatus(`${st.name || ""} ${st.description || ""}`, st.completed ? 100 : 0);
+  const key = league === "NFL" ? "nfl" : "nhl";
+  return {
+    id: `${key}-${ev.id}`, sourceId: ev.id, league, sport: league,
+    home: h.team?.displayName || h.team?.name || "Home team", away: a.team?.displayName || a.team?.name || "Away team",
+    homeAbbr: h.team?.abbreviation || "", awayAbbr: a.team?.abbreviation || "", homeId: h.team?.id || null, awayId: a.team?.id || null,
+    homeLogo: h.team?.logo || null, awayLogo: a.team?.logo || null,
+    date: ev.date, startMs: Date.parse(ev.date) || null, venue: comp.venue?.fullName || "Venue not listed",
+    round: league === "NFL" ? (ev.week?.number ? `Week ${ev.week.number}` : "NFL") : (ev.season?.name || "NHL"),
+    status, statusText: st.detail || st.description || status,
+    homeScore: status === "upcoming" ? null : num(h.score), awayScore: status === "upcoming" ? null : num(a.score), source: "ESPN"
+  };
+}
+async function loadNfl() {
+  const year = new Date().getFullYear();
+  const d = await fetchJson(`${ESPN}football/nfl/scoreboard?limit=1000&dates=${year}&seasontype=2`);
+  return (d.events || []).map(e => espnEvent("NFL", e));
+}
+async function loadNhl() {
+  const now = new Date(), y = now.getUTCMonth() < 6 ? now.getUTCFullYear() - 1 : now.getUTCFullYear();
+  const end = new Date(now.getTime() + 7 * 864e5).toISOString().slice(0, 10).replace(/-/g, "");
+  let d;
+  try { d = await fetchJson(`${ESPN}hockey/nhl/scoreboard?limit=1000&dates=${y}1001-${end}`); }
+  catch { d = await fetchJson(`${ESPN}hockey/nhl/scoreboard?limit=1000`); }
+  return (d.events || []).map(e => espnEvent("NHL", e));
+}
+async function loadAfl() {
+  const year = new Date().getFullYear(), base = "https://api.squiggle.com.au/?q=";
+  const h = { "User-Agent": "Vantasy/1.0 (personal project)" };
+  const [g, t] = await Promise.all([fetchJson(`${base}games;year=${year}`, h), fetchJson(`${base}teams;year=${year}`, h)]);
+  const games = Array.isArray(g) ? g : (g.games || []), teams = Array.isArray(t) ? t : (t.teams || []);
+  const map = {};
+  teams.forEach(x => { map[x.id] = { name: x.name || x.fullname || x.team, logo: x.logo ? (/^https?:/.test(x.logo) ? x.logo : "https://squiggle.com.au" + x.logo) : null }; });
+  return games.map(x => {
+    const side = p => {
+      const id = x[p + "teamid"] ?? x[p + "team"], raw = x[p + "team"];
+      return { name: x[p + "teamname"] || (typeof raw === "string" && isNaN(raw) ? raw : map[id]?.name) || `Team ${id}`, logo: map[id]?.logo || null };
     };
-    const base = "https://api.squiggle.com.au/?q=";
-    const [gamesResponse, teamsResponse] = await Promise.all([
-      fetch(`${base}games;year=${encodeURIComponent(year)}`, { headers }),
-      fetch(`${base}teams;year=${encodeURIComponent(year)}`, { headers })
-    ]);
-    if (!gamesResponse.ok) throw new Error(`Squiggle games request failed (${gamesResponse.status})`);
-    if (!teamsResponse.ok) throw new Error(`Squiggle teams request failed (${teamsResponse.status})`);
-    const [games, teams] = await Promise.all([gamesResponse.json(), teamsResponse.json()]);
-    return { games: Array.isArray(games) ? games : [], teams: Array.isArray(teams) ? teams : [] };
-  });
-}
-
-async function getCollegeFootball(year, apiKey) {
-  if (!apiKey) throw new Error("Missing College Football Data API key");
-  const keyTag = apiKey.slice(-6);
-  return cached(`cfb-${year}-${keyTag}`, async () => {
-    const headers = { "Authorization": `Bearer ${apiKey}`, "Accept": "application/json" };
-    const base = "https://api.collegefootballdata.com/games";
-    const urls = [
-      `${base}?year=${year}&seasonType=regular&classification=fbs`,
-      `${base}?year=${year}&seasonType=postseason&classification=fbs`
-    ];
-    const responses = await Promise.all(urls.map(url => fetch(url, { headers })));
-    const bad = responses.find(r => !r.ok);
-    if (bad) throw new Error(`College Football Data request failed (${bad.status})`);
-    const lists = await Promise.all(responses.map(r => r.json()));
-    const seen = new Set();
-    return lists.flat().filter(g => {
-      if (seen.has(g.id)) return false;
-      seen.add(g.id);
-      return true;
-    });
-  });
-}
-
-// ESPN scoreboard supplies NFL fixtures, status and scores.
-async function getNfl(year, week, seasonType) {
-  const cacheKey = `nfl-${year}-${week || "all"}-${seasonType}`;
-  return cached(cacheKey, async () => {
-    const params = new URLSearchParams({
-      limit: "1000",
-      dates: String(year),
-      seasontype: String(seasonType)
-    });
-    if (week) params.set("week", String(week));
-    const endpoint = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard";
-    const response = await fetch(`${endpoint}?${params}`);
-    if (!response.ok) throw new Error(`NFL data request failed (${response.status})`);
-    const data = await response.json();
+    const H = side("h"), A = side("a"), status = normaliseStatus(x.timestr, x.complete);
     return {
-      league: "NFL",
-      season: data.season || null,
-      week: data.week || null,
-      events: Array.isArray(data.events) ? data.events : []
+      id: `afl-${x.id}`, sourceId: x.id, league: "AFL", sport: "AFL", home: H.name, away: A.name, homeLogo: H.logo, awayLogo: A.logo,
+      date: x.date, startMs: x.unixtime ? x.unixtime * 1000 : null, venue: x.venue || "Venue not listed", round: x.round ? `Round ${x.round}` : "AFL",
+      status, statusText: x.timestr || status, homeScore: status === "upcoming" ? null : num(x.hscore), awayScore: status === "upcoming" ? null : num(x.ascore),
+      scoreDetail: `${x.hgoals ?? "?"}.${x.hbehinds ?? "?"} / ${x.agoals ?? "?"}.${x.abehinds ?? "?"}`, source: "Squiggle"
     };
   });
 }
-
-// ESPN scoreboard supplies NHL fixtures, live status and scores.
-async function getNhl() {
-  return cached("nhl-scoreboard", async () => {
-    const endpoint = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard?limit=1000";
-    const response = await fetch(endpoint);
-    if (!response.ok) throw new Error(`NHL data request failed (${response.status})`);
-    const data = await response.json();
+async function loadCfb() {
+  if (!CFBD_KEY) throw new Error("Not enabled. Set the CFBD_API_KEY environment variable on the server.");
+  const year = new Date().getFullYear(), headers = { Authorization: `Bearer ${CFBD_KEY}` };
+  const base = "https://api.collegefootballdata.com/games";
+  const lists = await Promise.all(["regular", "postseason"].map(s => fetchJson(`${base}?year=${year}&seasonType=${s}&classification=fbs`, headers)));
+  const seen = new Set();
+  return lists.flat().filter(g => !seen.has(g.id) && seen.add(g.id)).map(g => {
+    const status = normaliseStatus(g.status, g.completed ? 100 : 0);
+    const logo = id => id ? `https://a.espncdn.com/i/teamlogos/ncaa/500/${id}.png` : null;
+    const start = g.startDate || g.startTime;
     return {
-      league: "NHL",
-      events: Array.isArray(data.events) ? data.events : [],
-      leagues: Array.isArray(data.leagues) ? data.leagues : []
+      id: `cfb-${g.id}`, sourceId: g.id, league: "College Football", sport: "College Football", home: g.homeTeam || "Home team", away: g.awayTeam || "Away team",
+      homeId: g.homeId || null, awayId: g.awayId || null, homeLogo: logo(g.homeId), awayLogo: logo(g.awayId),
+      date: start, startMs: Date.parse(start) || null, venue: g.venue || "Venue not listed", round: g.week ? `Week ${g.week}` : (g.seasonType || "College football"),
+      status, statusText: g.status || status, homeScore: status === "upcoming" ? null : num(g.homePoints), awayScore: status === "upcoming" ? null : num(g.awayPoints), source: "CollegeFootballData"
     };
   });
 }
-
-// Scheduled world-title bouts; not every undercard bout.
-async function getBoxing() {
-  return cached("boxing-scheduled-title-bouts", async () => {
-    const endpoint = "https://openboxing.org/api/bouts/scheduled/index.json";
-    const response = await fetch(endpoint);
-    if (!response.ok) throw new Error(`Boxing data request failed (${response.status})`);
-    const data = await response.json();
-    const bouts = Array.isArray(data)
-      ? data
-      : (Array.isArray(data.bouts) ? data.bouts : []);
+function recordOf(b) {
+  if (!b || typeof b !== "object") return null;
+  const raw = b.record || b.proRecord || b.professionalRecord;
+  if (typeof raw === "string") { const m = raw.match(/(\d+)\s*[-–]\s*(\d+)(?:\s*[-–]\s*(\d+))?/); if (m) return { wins: +m[1], losses: +m[2], draws: +(m[3] || 0) }; }
+  const r = typeof raw === "object" && raw ? raw : b;
+  return Number.isFinite(Number(r.wins)) && Number.isFinite(Number(r.losses)) ? { wins: +r.wins, losses: +r.losses, draws: +(r.draws || 0) } : null;
+}
+async function loadBoxing() {
+  const d = await fetchJson("https://openboxing.org/api/bouts/scheduled/index.json");
+  const list = Array.isArray(d) ? d : (Array.isArray(d.bouts) ? d.bouts : []);
+  return list.map((b, i) => {
+    const A = b.boxers?.boxerA || b.boxerA || b.boxer1 || b.fighter1 || {}, B = b.boxers?.boxerB || b.boxerB || b.boxer2 || b.fighter2 || {};
+    const nameOf = x => typeof x === "string" ? x : (x.name || x.fullName || [x.firstName, x.lastName].filter(Boolean).join(" ") || "Fighter");
+    const img = x => (x && typeof x === "object" && (x.image || x.photo || x.imageUrl || x.headshot)) || null;
+    const raw = b.status || "Scheduled", date = b.date || b.scheduledDate || b.startDate || null;
     return {
-      league: "Boxing",
-      coverage: "Scheduled world-title bouts; not every undercard bout",
-      events: bouts
+      id: `boxing-${b.boutId || b.id || i}`, sourceId: b.boutId || b.id || i, league: "Boxing", sport: "Boxing", home: nameOf(A), away: nameOf(B),
+      homeLogo: img(A), awayLogo: img(B), homeRecord: recordOf(A), awayRecord: recordOf(B),
+      date, startMs: Date.parse(date) || null, venue: b.location?.venue || b.location?.name || (typeof b.location === "string" ? b.location : "Venue not listed"),
+      round: b.weight || b.weightClass || "World-title bout", status: normaliseStatus(raw, b.completed ? 100 : 0), statusText: raw,
+      homeScore: null, awayScore: null, source: "Open Boxing", boutResult: b.result || null, titles: Array.isArray(b.titles) ? b.titles.join(", ") : (b.titles || "")
     };
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://localhost:${PORT}`);
+const LOADERS = { AFL: loadAfl, NFL: loadNfl, NHL: loadNhl, "College Football": loadCfb, Boxing: loadBoxing };
+let eventState = { list: [], feeds: {}, at: 0 }, inflight = null;
+async function refreshEvents() {
+  const names = Object.keys(LOADERS);
+  const results = await Promise.allSettled(names.map(n => LOADERS[n]()));
+  let list = [];
+  names.forEach((n, i) => {
+    const r = results[i];
+    if (r.status === "fulfilled") { eventState.feeds[n] = { ok: true, count: r.value.length, at: Date.now() }; list = list.concat(r.value); }
+    else {
+      eventState.feeds[n] = { ok: false, error: r.reason.message, count: 0, at: Date.now() };
+      list = list.concat(eventState.list.filter(e => e.league === n)); // keep last good data
+    }
+  });
+  const rank = { live: 0, upcoming: 1, finished: 2 };
+  eventState.list = list.sort((a, b) => (rank[a.status] - rank[b.status]) || (new Date(a.date || 0) - new Date(b.date || 0)));
+  eventState.at = Date.now();
+}
+async function getEvents() {
+  if (Date.now() - eventState.at < CACHE_MS) return eventState;
+  if (!inflight) inflight = refreshEvents().finally(() => { inflight = null; });
+  await inflight;
+  return eventState;
+}
+const canPick = e => e.league !== "Boxing" && e.status === "upcoming" && (e.startMs == null || e.startMs > Date.now());
 
-  if (url.pathname === "/api/health") {
-    return send(res, 200, { ok: true, message: "Vantasy server is running" });
+// ---------- settlement ----------
+let settling = false;
+async function settle() {
+  if (settling) return;
+  settling = true;
+  try {
+    const { list } = await getEvents(), map = new Map(list.map(e => [e.id, e])), now = Date.now();
+    let changed = false;
+    for (const p of db.picks) {
+      if (p.status !== "pending") continue;
+      const e = map.get(p.eventId), user = db.users[p.userId];
+      if (!user) continue;
+      if (e && e.status === "finished" && Number.isFinite(e.homeScore) && Number.isFinite(e.awayScore)) {
+        const win = Model.grade(p, e);
+        p.status = win ? "won" : "lost"; p.payout = win ? round2(p.stake * p.odds) : 0;
+        user.credits = round2(user.credits + p.payout); p.settledAt = now; changed = true;
+      } else if (p.startMs && now - p.startMs > VOID_AFTER_MS && (!e || e.status !== "live")) {
+        p.status = "void"; p.payout = p.stake; user.credits = round2(user.credits + p.stake); p.settledAt = now; changed = true;
+      }
+    }
+    if (changed) saveDb();
+  } catch (e) { console.error("Settlement error:", e.message); }
+  finally { settling = false; }
+}
+
+// ---------- lineups and game stats (ESPN) ----------
+const lineupCache = new Map();
+const flat = r => (r.athletes || []).flatMap(g => g.items ? g.items : [g]);
+const player = x => ({
+  name: x.athlete?.displayName || x.displayName || x.fullName || "Player",
+  jersey: x.jersey ?? x.athlete?.jersey ?? "", pos: x.position?.abbreviation || x.athlete?.position?.abbreviation || "", starter: !!x.starter
+});
+async function findAflEspnEvent(e) {
+  const t = e.startMs || Date.parse(e.date); if (!t) return null;
+  const f = ms => new Date(ms).toISOString().slice(0, 10).replace(/-/g, "");
+  const d = await fetchJson(`${ESPN}${ESPN_PATH.AFL}/scoreboard?dates=${f(t - 864e5)}-${f(t + 864e5)}`);
+  const norm = s => String(s || "").toLowerCase();
+  const same = (a, b) => norm(a).includes(norm(b)) || norm(b).includes(norm(a));
+  return (d.events || []).find(ev => {
+    const cs = ev.competitions?.[0]?.competitors || [];
+    const h = cs.find(c => c.homeAway === "home")?.team?.displayName, a = cs.find(c => c.homeAway === "away")?.team?.displayName;
+    return h && a && same(h, e.home) && same(a, e.away);
+  }) || null;
+}
+async function buildLineup(e) {
+  const out = { available: false, confirmed: false, starters: { home: [], away: [] }, roster: { home: [], away: [] }, leaders: [], teamStats: [], note: "" };
+  const sport = ESPN_PATH[e.league];
+  if (!sport) { out.note = e.league === "Boxing" ? "Lineups do not apply to boxing. Fighter records are shown above." : "No lineup source for this league."; return out; }
+  let id = e.sourceId, ids = { home: e.homeId, away: e.awayId };
+  if (e.league === "AFL") {
+    const ev = await findAflEspnEvent(e);
+    if (!ev) { out.note = "AFL team lists were not found yet. Official teams are usually named about 24 hours before the first bounce."; return out; }
+    id = ev.id;
+    const cs = ev.competitions?.[0]?.competitors || [];
+    ids = { home: cs.find(c => c.homeAway === "home")?.team?.id, away: cs.find(c => c.homeAway === "away")?.team?.id };
   }
-
-  if (url.pathname === "/api/afl") {
-    const year = Number(url.searchParams.get("year")) || new Date().getFullYear();
-    try { return send(res, 200, await getAfl(year)); }
-    catch (err) { return send(res, 502, { error: err.message }); }
+  let summary = {};
+  try { summary = await fetchJson(`${ESPN}${sport}/summary?event=${encodeURIComponent(id)}`); } catch { /* fall back to team rosters */ }
+  (summary.rosters || []).forEach(r => {
+    const side = r.homeAway === "away" ? "away" : "home";
+    const list = (r.roster || []).map(player);
+    out.starters[side] = list.filter(p => p.starter);
+    out.roster[side] = list.filter(p => !p.starter);
+  });
+  out.confirmed = out.starters.home.length > 0 || out.starters.away.length > 0;
+  if (!out.confirmed) {
+    await Promise.all(["home", "away"].map(async side => {
+      if (!ids[side]) return;
+      try { out.roster[side] = flat(await fetchJson(`${ESPN}${sport}/teams/${ids[side]}/roster`)).map(player); } catch { /* leave empty */ }
+    }));
   }
+  (summary.leaders || []).forEach(t => {
+    const side = String(t.team?.id) === String(ids.away) ? "away" : "home";
+    (t.leaders || []).slice(0, 4).forEach(c => { const top = c.leaders?.[0]; if (top) out.leaders.push({ side, category: c.displayName || c.name, name: top.athlete?.displayName || "", value: top.displayValue || "" }); });
+  });
+  const bt = summary.boxscore?.teams || [];
+  const hs = bt.find(t => t.homeAway === "home")?.statistics || [], as = bt.find(t => t.homeAway === "away")?.statistics || [];
+  out.teamStats = hs.slice(0, 14).map(s => ({ label: s.label || s.name, home: s.displayValue, away: as.find(x => (x.name || x.label) === (s.name || s.label))?.displayValue ?? "–" }));
+  out.available = out.confirmed || out.roster.home.length > 0 || out.roster.away.length > 0;
+  out.note = out.confirmed ? "Confirmed starting lineup."
+    : out.available ? "Starting lineup not announced yet. Showing the current team roster instead." : "No roster or lineup was returned for this match.";
+  return out;
+}
 
-  if (url.pathname === "/api/cfb") {
-    const year = Number(url.searchParams.get("year")) || new Date().getFullYear();
-    const apiKey = req.headers["x-cfbd-key"];
-    if (!apiKey) return send(res, 400, { error: "Missing x-cfbd-key header" });
-    try { return send(res, 200, await getCollegeFootball(year, apiKey)); }
-    catch (err) { return send(res, 502, { error: err.message }); }
+// ---------- routes ----------
+const routes = [];
+const route = (method, pattern, handler, auth = false) => routes.push({ method, pattern, handler, auth });
+function match(pattern, pathname) {
+  const a = pattern.split("/"), b = pathname.split("/");
+  if (a.length !== b.length) return null;
+  const params = {};
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].startsWith(":")) params[a[i].slice(1)] = decodeURIComponent(b[i]);
+    else if (a[i] !== b[i]) return null;
   }
+  return params;
+}
+const clean = (s, max) => String(s ?? "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, max);
 
-  if (url.pathname === "/api/nfl") {
-    const year = Number(url.searchParams.get("year")) || new Date().getFullYear();
-    const week = Number(url.searchParams.get("week")) || null;
-    const seasonType = Number(url.searchParams.get("seasontype")) || 2;
-    if (year < 2000 || year > 2100) return send(res, 400, { error: "Invalid NFL season year" });
-    if (week && (week < 1 || week > 22)) return send(res, 400, { error: "Invalid NFL week" });
-    if (![1, 2, 3].includes(seasonType)) return send(res, 400, { error: "Invalid NFL season type" });
-    try { return send(res, 200, await getNfl(year, week, seasonType)); }
-    catch (err) { return send(res, 502, { error: err.message }); }
+route("POST", "/api/register", async ({ req, res, body, ip }) => {
+  rateLimit(ip);
+  const username = clean(body.username, 20), password = String(body.password || "");
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) throw new HttpError(400, "Username must be 3–20 letters, numbers or underscores.");
+  if (password.length < 8 || password.length > 200) throw new HttpError(400, "Password must be at least 8 characters.");
+  if (db.names[username.toLowerCase()]) throw new HttpError(409, "That username is taken.");
+  const salt = crypto.randomBytes(16).toString("hex");
+  const user = { id: crypto.randomUUID(), username, salt, hash: (await scrypt(password, salt)).toString("hex"), credits: START_CREDITS, createdAt: Date.now() };
+  if (db.names[username.toLowerCase()]) throw new HttpError(409, "That username is taken.");
+  db.users[user.id] = user; db.names[username.toLowerCase()] = user.id;
+  startSession(req, res, user, 201, { user: publicUser(user), bonus: START_CREDITS });
+});
+route("POST", "/api/login", async ({ req, res, body, ip }) => {
+  rateLimit(ip);
+  const user = db.users[db.names[String(body.username || "").toLowerCase()]];
+  const salt = user ? user.salt : "0".repeat(32);
+  const hash = await scrypt(String(body.password || "").slice(0, 200), salt);
+  if (!user || !crypto.timingSafeEqual(hash, Buffer.from(user.hash, "hex"))) throw new HttpError(401, "Username or password is incorrect.");
+  startSession(req, res, user, 200, { user: publicUser(user) });
+});
+route("POST", "/api/logout", ({ req, res }) => {
+  const t = cookies(req).vsid;
+  if (t && db.sessions[sha(t)]) { delete db.sessions[sha(t)]; saveDb(); }
+  send(res, 200, { ok: true }, undefined, { "Set-Cookie": "vsid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" });
+});
+route("GET", "/api/me", ({ res, user }) => send(res, 200, { user: user ? publicUser(user) : null }));
+route("GET", "/api/health", ({ res }) => send(res, 200, { ok: true }));
+
+route("GET", "/api/events", async ({ res }) => {
+  const s = await getEvents();
+  send(res, 200, { events: s.list.map(e => ({ ...e, canPick: canPick(e) })), feeds: s.feeds, updated: s.at, cfbEnabled: !!CFBD_KEY,
+    limits: { min: MIN_STAKE, max: MAX_STAKE } });
+});
+route("GET", "/api/lineup", async ({ res, url }) => {
+  const id = url.searchParams.get("eventId") || "";
+  const e = (await getEvents()).list.find(x => x.id === id);
+  if (!e) throw new HttpError(404, "Match not found.");
+  const hit = lineupCache.get(id);
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return send(res, 200, hit.value);
+  let value;
+  try { value = await buildLineup(e); } catch (err) { value = { available: false, starters: { home: [], away: [] }, roster: { home: [], away: [] }, leaders: [], teamStats: [], note: "Lineup data could not be loaded right now." }; }
+  lineupCache.set(id, { at: Date.now(), value });
+  send(res, 200, value);
+});
+
+route("GET", "/api/picks", ({ res, user }) => send(res, 200, { picks: db.picks.filter(p => p.userId === user.id).sort((a, b) => b.createdAt - a.createdAt).slice(0, 300).map(({ userId, ...p }) => p) }), true);
+route("POST", "/api/picks", async ({ res, user, body }) => {
+  const { list } = await getEvents();
+  const e = list.find(x => x.id === body.eventId);
+  if (!e || !canPick(e)) throw new HttpError(400, "Picks for this match are closed.");
+  const q = Model.quote(e, list, body.type, body.value);
+  if (!q) throw new HttpError(400, "That pick is not valid.");
+  const stake = Number(body.stake);
+  if (!Number.isInteger(stake) || stake < MIN_STAKE || stake > MAX_STAKE) throw new HttpError(400, `Stake must be a whole number from ${MIN_STAKE} to ${MAX_STAKE} credits.`);
+  if (stake > user.credits) throw new HttpError(400, `You only have ${round2(user.credits)} credits.`);
+  if (db.picks.some(p => p.userId === user.id && p.eventId === e.id && p.status === "pending" && p.key === q.key)) throw new HttpError(409, "You already made that exact pick.");
+  user.credits = round2(user.credits - stake);
+  const pick = { id: crypto.randomUUID(), userId: user.id, eventId: e.id, league: e.league, match: `${e.home} vs ${e.away}`, type: body.type, value: body.value, key: q.key,
+    label: q.label, stake, odds: q.odds, pct: q.pct, status: "pending", payout: 0, createdAt: Date.now(), startMs: e.startMs || Date.parse(e.date) || null };
+  db.picks.push(pick); saveDb();
+  const { userId, ...out } = pick;
+  send(res, 201, { pick: out, user: publicUser(user) });
+}, true);
+route("DELETE", "/api/picks/:id", ({ res, user, params }) => {
+  const i = db.picks.findIndex(p => p.id === params.id && p.userId === user.id);
+  if (i < 0) throw new HttpError(404, "Pick not found.");
+  const p = db.picks[i], e = eventState.list.find(x => x.id === p.eventId);
+  if (p.status !== "pending" || !e || !canPick(e)) throw new HttpError(400, "This pick is locked because the match has started.");
+  user.credits = round2(user.credits + p.stake); db.picks.splice(i, 1); saveDb();
+  send(res, 200, { user: publicUser(user) });
+}, true);
+
+route("GET", "/api/leaderboard", ({ res, user }) => {
+  const all = board(Object.keys(db.users)), top = all.slice(0, 50).map(({ id, ...r }) => r);
+  const me = user ? all.find(r => r.id === user.id) : null;
+  send(res, 200, { top, me: me ? { rank: me.rank, total: me.total } : null, players: all.length, updated: Date.now() });
+});
+
+const mineLeagues = u => db.leagues.filter(l => l.members.includes(u.id));
+const leagueOut = l => ({ id: l.id, name: l.name, code: l.code, members: l.members.length, owner: db.users[l.ownerId]?.username || "" });
+route("GET", "/api/leagues", ({ res, user }) => send(res, 200, { leagues: mineLeagues(user).map(leagueOut) }), true);
+route("POST", "/api/leagues", ({ res, user, body }) => {
+  const name = clean(body.name, 30);
+  if (name.length < 3) throw new HttpError(400, "League name must be at least 3 characters.");
+  if (mineLeagues(user).length >= 10) throw new HttpError(400, "You can be in up to 10 leagues.");
+  let code; do { code = Array.from({ length: 6 }, () => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[crypto.randomInt(31)]).join(""); } while (db.leagues.some(l => l.code === code));
+  const league = { id: crypto.randomUUID(), name, code, ownerId: user.id, members: [user.id], createdAt: Date.now() };
+  db.leagues.push(league); saveDb();
+  send(res, 201, { league: leagueOut(league) });
+}, true);
+route("POST", "/api/leagues/join", ({ res, user, body, ip }) => {
+  rateLimit(ip + ":join", 30);
+  const league = db.leagues.find(l => l.code === clean(body.code, 6).toUpperCase());
+  if (!league) throw new HttpError(404, "No league has that code.");
+  if (league.members.includes(user.id)) throw new HttpError(409, "You are already in that league.");
+  if (league.members.length >= 50) throw new HttpError(400, "That league is full (50 players).");
+  if (mineLeagues(user).length >= 10) throw new HttpError(400, "You can be in up to 10 leagues.");
+  league.members.push(user.id); saveDb();
+  send(res, 200, { league: leagueOut(league) });
+}, true);
+route("GET", "/api/leagues/:id", ({ res, user, params }) => {
+  const l = db.leagues.find(x => x.id === params.id && x.members.includes(user.id));
+  if (!l) throw new HttpError(404, "League not found.");
+  send(res, 200, { league: leagueOut(l), table: board(l.members).map(({ id, ...r }) => ({ ...r, you: id === user.id })), updated: Date.now() });
+}, true);
+route("POST", "/api/leagues/:id/leave", ({ res, user, params }) => {
+  const i = db.leagues.findIndex(x => x.id === params.id && x.members.includes(user.id));
+  if (i < 0) throw new HttpError(404, "League not found.");
+  const l = db.leagues[i];
+  l.members = l.members.filter(m => m !== user.id);
+  if (!l.members.length) db.leagues.splice(i, 1); else if (l.ownerId === user.id) l.ownerId = l.members[0];
+  saveDb(); send(res, 200, { ok: true });
+}, true);
+
+async function handleApi(req, res, url) {
+  try {
+    for (const r of routes) {
+      if (r.method !== req.method) continue;
+      const params = match(r.pattern, url.pathname);
+      if (!params) continue;
+      const ctx = { req, res, url, params, ip: clientIp(req), user: await sessionUser(req), body: null };
+      if (r.auth && !ctx.user) throw new HttpError(401, "Please log in.");
+      if (req.method === "POST") ctx.body = await readJson(req);
+      return await r.handler(ctx);
+    }
+    send(res, 404, { error: "Not found" });
+  } catch (err) {
+    if (err instanceof HttpError) return send(res, err.status, { error: err.message });
+    console.error(err);
+    send(res, 500, { error: "Something went wrong on the server." });
   }
+}
 
-  if (url.pathname === "/api/nhl") {
-    try { return send(res, 200, await getNhl()); }
-    catch (err) { return send(res, 502, { error: err.message }); }
-  }
-
-  if (url.pathname === "/api/boxing") {
-    try { return send(res, 200, await getBoxing()); }
-    catch (err) { return send(res, 502, { error: err.message }); }
-  }
-
-  let pathname;
-  try { pathname = decodeURIComponent(url.pathname); }
-  catch { return send(res, 400, { error: "Invalid URL path" }); }
-
-  if (pathname === "/") pathname = "/index.html";
-
-  const filePath = path.resolve(ROOT, "." + pathname);
-
-  if (!filePath.startsWith(ROOT + path.sep) && filePath !== path.join(ROOT, "index.html")) {
-    return send(res, 403, { error: "Forbidden" });
-  }
-
-  fs.readFile(filePath, (err, data) => {
+// Only these files are public. The data folder, server.js and package.json are never served.
+const STATIC = { "/": "index.html", "/index.html": "index.html", "/style.css": "style.css", "/script.js": "script.js", "/model.js": "model.js" };
+const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://localhost");
+  if (url.pathname.startsWith("/api/")) return handleApi(req, res, url);
+  const file = STATIC[url.pathname];
+  if (!file || req.method !== "GET") return send(res, 404, "File not found", "text/plain; charset=utf-8");
+  fs.readFile(path.join(ROOT, file), (err, data) => {
     if (err) return send(res, 404, "File not found", "text/plain; charset=utf-8");
-    const ext = path.extname(filePath).toLowerCase();
-    const types = {
-      ".html": "text/html; charset=utf-8",
-      ".css": "text/css; charset=utf-8",
-      ".js": "text/javascript; charset=utf-8",
-      ".json": "application/json; charset=utf-8"
-    };
-    res.writeHead(200, { "Content-Type": types[ext] || "application/octet-stream" });
+    res.writeHead(200, { "Content-Type": TYPES[path.extname(file)], "Cache-Control": "no-cache", ...SECURITY });
     res.end(data);
   });
 });
 
-server.listen(PORT, () => console.log(`Vantasy is running on port ${PORT}`));
+loadDb();
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`Vantasy is running on port ${PORT}`));
+  settle(); setInterval(settle, CACHE_MS + 5000);
+}
+module.exports = { server, _test: { setEvents: list => { eventState = { list, feeds: {}, at: Date.now() + 1e12 }; }, settle, db: () => db } };

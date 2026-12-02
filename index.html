@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -9,36 +8,41 @@
 </head>
 <body>
 <header>
-  <div class="logo">VIRTUAL<span>FANTASY</span></div>
+  <div class="logo">VAN<span>TASY</span></div>
   <nav>
     <button class="nav-btn active" data-page="home">Home</button>
     <button class="nav-btn" data-page="sports">Matches</button>
     <button class="nav-btn" data-page="predictions">My Picks</button>
     <button class="nav-btn" data-page="leaderboard">Leaderboard</button>
+    <button class="nav-btn" data-page="leagues">Friends leagues</button>
     <button class="nav-btn" data-page="settings">Data settings</button>
   </nav>
-  <div class="points">FANTASY POINTS <strong id="points">0</strong></div>
+  <div class="account">
+    <div class="points">CREDITS <strong id="points">–</strong></div>
+    <div id="account-box"></div>
+  </div>
 </header>
 
 <main>
   <section id="home" class="page active">
     <div class="hero">
-      <span class="tag">YOUR SPORTS FANTASY HUB</span>
+      <span class="tag">YOUR SPORTS PREDICTION HUB</span>
       <h1>FOLLOW THE GAME.<br><span>CALL THE RESULT.</span></h1>
-      <p>Live fixtures, match information and free fantasy predictions for AFL, NFL, College Football, NHL and Boxing.</p>
+      <p>Live fixtures, team stats, lineups and chance estimates for AFL, NFL, College Football, NHL and Boxing. Make an account, get 1,000 free credits and climb the leaderboard.</p>
       <button class="primary-btn" data-go="sports">EXPLORE MATCHES →</button>
+      <button class="secondary-btn" id="hero-signup" hidden>CREATE FREE ACCOUNT</button>
     </div>
     <div class="stats">
-      <div class="stat-card"><span>FANTASY POINTS</span><strong id="home-points">0</strong></div>
+      <div class="stat-card"><span>CREDITS</span><strong id="home-points">–</strong></div>
       <div class="stat-card"><span>PICKS MADE</span><strong id="home-picks">0</strong></div>
-      <div class="stat-card"><span>CORRECT PICKS</span><strong id="home-correct">0</strong></div>
+      <div class="stat-card"><span>WON PICKS</span><strong id="home-correct">0</strong></div>
     </div>
     <div class="section-head"><h2>LIVE & UPCOMING</h2><span id="last-updated" class="muted">Waiting for data…</span></div>
     <div id="home-events" class="event-grid"></div>
   </section>
 
   <section id="sports" class="page">
-    <div class="page-heading"><span class="tag">FIXTURES & RESULTS</span><h1>MATCH CENTRE</h1><p>Choose a match or fight to see its details and free prediction options.</p></div>
+    <div class="page-heading"><span class="tag">FIXTURES & RESULTS</span><h1>MATCH CENTRE</h1><p>Choose a match or fight to see stats, lineups, chance estimates and payouts.</p></div>
     <div class="filters">
       <button class="filter-btn active" data-filter="All">All</button>
       <button class="filter-btn" data-filter="AFL">AFL</button>
@@ -55,75 +59,76 @@
   </section>
 
   <section id="predictions" class="page">
-    <div class="page-heading"><span class="tag">YOUR FANTASY ACTIVITY</span><h1>MY PICKS</h1><p>Results are checked automatically when supported match data becomes final.</p></div>
+    <div class="page-heading"><span class="tag">YOUR ACTIVITY</span><h1>MY PICKS</h1><p>Picks are saved to your account and settled automatically when the match result is final.</p></div>
     <div id="my-predictions"></div>
   </section>
 
   <section id="leaderboard" class="page">
-    <div class="page-heading"><span class="tag">YOUR PROGRESS</span><h1>LEADERBOARD</h1><p>Your fantasy score is based on correct predictions.</p></div>
-    <div class="panel">
-      <div class="leader-row"><span>01</span> You <strong id="leader-points">0 pts</strong></div>
-      <p class="muted small">This is a local demo leaderboard. It is not shared with other players.</p>
+    <div class="page-heading"><span class="tag">ALL PLAYERS</span><h1>LEADERBOARD</h1><p>Ranked by total credits, including credits currently staked on open picks. Updates automatically.</p></div>
+    <div class="panel"><div id="board-rows"></div><p id="board-meta" class="muted small"></p></div>
+  </section>
+
+  <section id="leagues" class="page">
+    <div class="page-heading"><span class="tag">PLAY WITH FRIENDS</span><h1>FRIENDS LEAGUES</h1><p>Create a private league and share its code, or join a friend's league with their code.</p></div>
+    <div id="leagues-guest" class="empty-state" hidden>Log in to create or join a league.</div>
+    <div id="leagues-main">
+      <div class="league-forms">
+        <div class="panel"><h2>CREATE A LEAGUE</h2><label for="league-name">League name</label><input id="league-name" maxlength="30" placeholder="e.g. Sunday Footy Crew"><button class="primary-btn" id="league-create">CREATE LEAGUE</button></div>
+        <div class="panel"><h2>JOIN WITH A CODE</h2><label for="league-code">6-letter code</label><input id="league-code" maxlength="6" placeholder="e.g. K7M2QX" autocapitalize="characters"><button class="primary-btn" id="league-join">JOIN LEAGUE</button></div>
+      </div>
+      <p id="league-message" class="muted small" role="status"></p>
+      <div id="league-list" class="league-list"></div>
+      <div id="league-table" class="panel" hidden></div>
     </div>
   </section>
 
   <section id="settings" class="page">
-    <div class="page-heading"><span class="tag">CONNECTIONS</span><h1>DATA SETTINGS</h1><p>Connect the public sports data sources. Your college football key stays in this browser.</p></div>
+    <div class="page-heading"><span class="tag">CONNECTIONS</span><h1>DATA SETTINGS</h1><p>Status of the public sports data sources the server connects to.</p></div>
     <div class="panel settings-panel">
-      <h2>AFL</h2>
-      <p>Uses the public Squiggle fixture and score feed. No API key is needed.</p>
-      <div id="afl-connection" class="connection good">AFL feed: ready to connect</div>
-      <hr>
-
-      <h2>NFL</h2>
-      <p>Uses ESPN's public scoreboard data for NFL fixtures, game status and scores. No API key is needed.</p>
-      <div id="nfl-connection" class="connection warn">NFL feed: waiting to connect</div>
-      <hr>
-
-      <h2>NHL</h2>
-      <p>Uses ESPN's public scoreboard data for NHL fixtures, game status and scores.</p>
-      <div id="nhl-connection" class="connection warn">NHL feed: waiting to connect</div>
-      <hr>
-
-      <h2>Boxing</h2>
-      <p>Uses scheduled world-title bout information from Open Boxing.</p>
-      <div id="boxing-connection" class="connection warn">Boxing feed: waiting to connect</div>
-      <hr>
-
+      <h2>AFL</h2><p>Squiggle public fixture and score feed. No API key needed.</p><div id="afl-connection" class="connection warn">AFL feed: waiting</div><hr>
+      <h2>NFL</h2><p>ESPN public scoreboard for fixtures, status, scores and team logos.</p><div id="nfl-connection" class="connection warn">NFL feed: waiting</div><hr>
+      <h2>NHL</h2><p>ESPN public scoreboard for fixtures, live status, scores and team logos.</p><div id="nhl-connection" class="connection warn">NHL feed: waiting</div><hr>
+      <h2>Boxing</h2><p>Scheduled world-title bouts from Open Boxing. Boxing shows estimates only; picks are not open because the feed has no reliable results.</p><div id="boxing-connection" class="connection warn">Boxing feed: waiting</div><hr>
       <h2>College football</h2>
-      <p>College Football Data requires an API key. Enter it below if you already have one.</p>
-      <label for="cfbd-key">College Football Data API key</label>
-      <input id="cfbd-key" type="password" autocomplete="off" placeholder="Paste your API key">
-      <div class="button-row"><button id="save-key" class="primary-btn">SAVE KEY</button><button id="clear-key" class="secondary-btn">CLEAR</button></div>
-      <p id="key-message" class="muted small">The key is stored only in this browser's local storage. Do not share it or publish it in code.</p>
-      <hr>
-
+      <p>College Football Data needs an API key. The key now lives on the server, so it is never sent to players' browsers. Set the <code>CFBD_API_KEY</code> environment variable and restart the server.</p>
+      <div id="cfb-connection" class="connection warn">College football feed: waiting</div><hr>
       <h2>Refresh</h2>
-      <p>Scores and fixture lists refresh automatically. You can also refresh manually.</p>
+      <p>Fixtures and results refresh automatically every minute.</p>
       <button id="refresh-now" class="secondary-btn">REFRESH DATA NOW</button>
-      <p class="muted small">Data availability and update speed depend on the providers. Prediction estimates use available completed-game scoring data and are not guarantees.</p>
-      <p class="muted small">Keep the project running through the local server. Opening index.html directly will not connect to the data feeds.</p>
+      <p class="muted small">Estimates use completed-game scoring data and are not guarantees. Run the project through the Node server; opening index.html directly will not work.</p>
     </div>
   </section>
 </main>
 
 <aside id="pick-panel">
-  <div class="slip-header"><h2>YOUR PICKS</h2><span class="tag">FANTASY</span></div>
-  <p id="slip-empty">Open a match and add a prediction.</p>
+  <div class="slip-header"><h2>OPEN PICKS</h2><span class="tag">SAVED</span></div>
+  <p id="slip-empty">Open a match and add a pick. Picks are saved to your account straight away.</p>
   <div id="slip-items"></div>
-  <button class="primary-btn full-btn" id="save-picks" disabled>SAVE PICKS</button>
-  <p id="slip-message"></p>
-  <p class="small-note">Free fantasy points only. No money, wagering or bookmaker odds. Percentages are estimates, not guarantees.</p>
+  <p id="slip-message" role="status"></p>
+  <p class="small-note">Credits are virtual. They have no cash value, cannot be bought and cannot be withdrawn. Percentages are estimates, not guarantees.</p>
 </aside>
 
 <div id="match-modal" class="modal" aria-hidden="true">
-  <div class="modal-card">
-    <button class="modal-close" id="close-modal" aria-label="Close">×</button>
-    <div id="match-detail"></div>
+  <div class="modal-card"><button class="modal-close" id="close-modal" aria-label="Close">×</button><div id="match-detail"></div></div>
+</div>
+
+<div id="auth-modal" class="modal" aria-hidden="true">
+  <div class="modal-card auth-card">
+    <button class="modal-close" id="close-auth" aria-label="Close">×</button>
+    <h2 id="auth-title">LOG IN</h2>
+    <p id="auth-sub" class="muted"></p>
+    <label for="auth-user">Username</label>
+    <input id="auth-user" autocomplete="username" maxlength="20">
+    <label for="auth-pass">Password</label>
+    <input id="auth-pass" type="password" autocomplete="current-password" maxlength="200">
+    <p id="auth-error" class="auth-error" role="alert"></p>
+    <button class="primary-btn full-btn" id="auth-submit">LOG IN</button>
+    <button class="link-btn" id="auth-switch"></button>
   </div>
 </div>
 
-<footer>VANTASY · FREE SPORTS PREDICTION GAME</footer>
+<footer>VANTASY · FREE SPORTS PREDICTION GAME · VIRTUAL CREDITS ONLY</footer>
+<script src="model.js"></script>
 <script src="script.js"></script>
 </body>
 </html>

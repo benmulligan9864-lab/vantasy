@@ -1,0 +1,149 @@
+// VANTASY shared model. Loaded by the browser (window.VantasyModel) and by server.js (require).
+// Estimates are simple statistical guesses from completed games. They are not guarantees.
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) module.exports = factory();
+  else root.VantasyModel = factory();
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+
+  const CFG = {
+    NFL: { base: 21, homeAdv: 2, winScale: 10, totals: [35, 42, 49, 55], teamLines: [20, 30], unit: "points" },
+    AFL: { base: 85, homeAdv: 6, winScale: 40, totals: [150, 165, 180, 195], teamLines: [80, 100], unit: "points" },
+    "College Football": { base: 28, homeAdv: 3, winScale: 13, totals: [45, 52, 59, 66], teamLines: [24, 35], unit: "points" },
+    NHL: { base: 3, homeAdv: 0.2, winScale: 1.5, totals: [4.5, 5.5, 6.5], teamLines: [3, 4], unit: "goals" }
+  };
+  const FIXED = { exact: 25, margin: 10, total: 12 }; // fixed payout multipliers
+  const PAYOUT_RATE = 0.95;
+
+  const pct = (x, lo = 5, hi = 95) => Math.max(lo, Math.min(hi, Math.round(100 / (1 + Math.exp(-x)))));
+  const oddsFromPct = p => Math.max(1.05, Math.min(25, Math.round((PAYOUT_RATE * 100 / p) * 100) / 100));
+  const isFinal = e => e.status === "finished" && Number.isFinite(e.homeScore) && Number.isFinite(e.awayScore);
+
+  function teamStats(events, league, name, cfg) {
+    const games = events.filter(x => x.league === league && isFinal(x) && (x.home === name || x.away === name))
+      .sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0));
+    if (!games.length) return { n: 0, wins: 0, losses: 0, scored: cfg.base, allowed: cfg.base, winPct: 0.5, form: [] };
+    let scored = 0, allowed = 0, wins = 0, losses = 0;
+    const form = [];
+    games.forEach(g => {
+      const home = g.home === name;
+      const own = home ? g.homeScore : g.awayScore, opp = home ? g.awayScore : g.homeScore;
+      scored += own; allowed += opp;
+      if (own > opp) { wins++; form.push("W"); } else if (own < opp) { losses++; form.push("L"); } else form.push("D");
+    });
+    return { n: games.length, wins, losses, scored: scored / games.length, allowed: allowed / games.length,
+      winPct: wins / games.length, form: form.slice(-5) };
+  }
+
+  function boxing(e) {
+    const h = e.homeRecord, a = e.awayRecord;
+    if (!h || !a) return null;
+    const hb = h.wins + h.losses + h.draws, ab = a.wins + a.losses + a.draws;
+    if (!hb || !ab) return null;
+    const hr = (h.wins + h.draws * 0.5) / hb, ar = (a.wins + a.draws * 0.5) / ab;
+    const homeWin = Math.max(15, Math.min(85, Math.round(100 / (1 + Math.exp(-((hr - ar) / 0.16))))));
+    const awayWin = 100 - homeWin;
+    return {
+      homeWin, awayWin, markets: [], boxing: true,
+      title: "BOXING FIGHT ESTIMATES",
+      description: `Record-only estimates. ${e.home}: ${h.wins}-${h.losses}-${h.draws}. ${e.away}: ${a.wins}-${a.losses}-${a.draws}. Opponent strength and other factors are not included.`,
+      items: [[`${e.home} to win`, homeWin, oddsFromPct(homeWin)], [`${e.away} to win`, awayWin, oddsFromPct(awayWin)]],
+      stats: { home: { n: hb, wins: h.wins, losses: h.losses, draws: h.draws, form: [] }, away: { n: ab, wins: a.wins, losses: a.losses, draws: a.draws, form: [] } }
+    };
+  }
+
+  function estimate(e, events) {
+    if (e.league === "Boxing") return boxing(e);
+    const cfg = CFG[e.league];
+    if (!cfg) return null;
+    const h = teamStats(events, e.league, e.home, cfg), a = teamStats(events, e.league, e.away, cfg);
+    const k = cfg.winScale * 1.2;
+    const diff = ((h.scored - h.allowed) + (h.winPct - 0.5) * k + cfg.homeAdv) - ((a.scored - a.allowed) + (a.winPct - 0.5) * k);
+    const homeWin = pct(diff / cfg.winScale), awayWin = 100 - homeWin;
+    const hExp = (h.scored + a.allowed) / 2, aExp = (a.scored + h.allowed) / 2;
+    const total = hExp + aExp, ts = total * 0.19, ps = cfg.base * 0.24;
+    const [t0, t1] = cfg.teamLines;
+    const teamAtLeast = (exp, line) => pct((exp - (line - 0.5)) / ps, 3, 95);
+    const h0 = teamAtLeast(hExp, t0), a0 = teamAtLeast(aExp, t0), h1 = teamAtLeast(hExp, t1, 3, 90), a1 = teamAtLeast(aExp, t1, 3, 90);
+    const markets = [
+      { id: "winH", label: `${e.home} wins`, pct: homeWin },
+      { id: "winA", label: `${e.away} wins`, pct: awayWin },
+      ...cfg.totals.map(l => ({ id: `over${l}`, label: `Total ${cfg.unit} over ${l}`, pct: pct((total - l) / ts) })),
+      { id: "homeT", label: `${e.home} scores ${t0}+`, pct: h0 },
+      { id: "awayT", label: `${e.away} scores ${t0}+`, pct: a0 },
+      { id: "eitherB", label: `Either team scores ${t1}+`, pct: Math.max(3, Math.min(95, Math.round(100 - (100 - h1) * (100 - a1) / 100))) },
+      { id: "bothT", label: `Both teams score ${t0}+`, pct: Math.max(3, Math.min(95, Math.round(h0 * a0 / 100))) }
+    ];
+    const none = !h.n && !a.n;
+    return {
+      homeWin, awayWin, markets,
+      title: `${e.league.toUpperCase()} GAME ESTIMATES`,
+      description: none
+        ? "No completed games are loaded for these teams yet, so these are league-average estimates with a small home-ground edge. They are estimates, not guarantees."
+        : `Based on completed games loaded: ${h.n} for ${e.home} and ${a.n} for ${e.away}. These are estimates, not guarantees.`,
+      items: markets.map(m => [m.label, m.pct, oddsFromPct(m.pct)]),
+      stats: { home: h, away: a }
+    };
+  }
+
+  const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+
+  // Returns { label, pct, odds, key } for a pick, or null when the pick is invalid.
+  function quote(e, events, type, value) {
+    value = value || {};
+    if (type === "winner") {
+      if (value.winner !== e.home && value.winner !== e.away) return null;
+      const est = estimate(e, events);
+      if (!est) return null;
+      const p = value.winner === e.home ? est.homeWin : est.awayWin;
+      return { label: `Winner: ${value.winner}`, pct: p, odds: oddsFromPct(p), key: `winner:${value.winner}` };
+    }
+    if (e.league === "Boxing") return null;
+    if (type === "exact") {
+      if (!isInt(value.home, 0, 300) || !isInt(value.away, 0, 300)) return null;
+      return { label: `Exact score: ${value.home}–${value.away}`, pct: null, odds: FIXED.exact, key: `exact:${value.home}-${value.away}` };
+    }
+    if (type === "margin") {
+      if (!isInt(value.margin, 1, 200) || (value.winner !== e.home && value.winner !== e.away)) return null;
+      return { label: `${value.winner} by ${value.margin}`, pct: null, odds: FIXED.margin, key: `margin:${value.winner}:${value.margin}` };
+    }
+    if (type === "total") {
+      if (!isInt(value.total, 0, 500)) return null;
+      return { label: `Total score: ${value.total}`, pct: null, odds: FIXED.total, key: `total:${value.total}` };
+    }
+    if (type === "market") {
+      const est = estimate(e, events);
+      const m = est && est.markets.find(x => x.id === value.market);
+      if (!m || (value.choice !== "yes" && value.choice !== "no")) return null;
+      const p = value.choice === "yes" ? m.pct : 100 - m.pct;
+      return { label: `${m.label}: ${value.choice.toUpperCase()}`, pct: p, odds: oddsFromPct(p), key: `market:${m.id}:${value.choice}` };
+    }
+    return null;
+  }
+
+  function marketOutcome(id, e) {
+    const cfg = CFG[e.league], H = e.homeScore, A = e.awayScore;
+    if (id === "winH") return H > A;
+    if (id === "winA") return A > H;
+    if (id.startsWith("over")) return H + A > Number(id.slice(4));
+    if (id === "homeT") return H >= cfg.teamLines[0];
+    if (id === "awayT") return A >= cfg.teamLines[0];
+    if (id === "eitherB") return H >= cfg.teamLines[1] || A >= cfg.teamLines[1];
+    if (id === "bothT") return H >= cfg.teamLines[0] && A >= cfg.teamLines[0];
+    return false;
+  }
+
+  // True when the pick won. Only call with a final event that has scores.
+  function grade(p, e) {
+    const H = e.homeScore, A = e.awayScore, v = p.value || {};
+    const winner = H === A ? "Draw" : (H > A ? e.home : e.away);
+    if (p.type === "winner") return v.winner === winner;
+    if (p.type === "exact") return v.home === H && v.away === A;
+    if (p.type === "margin") return v.winner === winner && v.margin === Math.abs(H - A);
+    if (p.type === "total") return v.total === H + A;
+    if (p.type === "market") return marketOutcome(v.market, e) === (v.choice === "yes");
+    return false;
+  }
+
+  return { CFG, FIXED, estimate, quote, grade, oddsFromPct, teamStats };
+});
