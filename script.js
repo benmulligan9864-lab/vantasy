@@ -484,30 +484,6 @@ function estimateProbabilities(e) {
 
   return null;
 }
-    return { scored: scored / games.length, allowed: allowed / games.length,
-      winPct: wins / games.length, n: games.length };
-  {;
-  const h = teamStats(e.home), a = teamStats(e.away);
-  const homeStrength = (h.scored - h.allowed) + (h.winPct - 0.5) * 12 + 2;
-  const awayStrength = (a.scored - a.allowed) + (a.winPct - 0.5) * 12;
-  const diff = (h.n === 0 && a.n === 0) ? 0 : homeStrength - awayStrength;
-  const homeWin = Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-diff / 10)))));
-  const awayWin = 100 - homeWin;
-  const avgTotal = (h.scored + a.scored + h.allowed + a.allowed) / 2;
-  const pctOver = line => Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-(avgTotal-line) / 8)))));
-  const pctHome20 = Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-(h.scored-20) / 5)))));
-  const pctAway20 = Math.max(5, Math.min(95, Math.round(100 / (1 + Math.exp(-(a.scored-20) / 5)))));
-  const pctHome30 = Math.max(3, Math.min(90, Math.round(100 / (1 + Math.exp(-(h.scored-30) / 6)))));
-  const pctAway30 = Math.max(3, Math.min(90, Math.round(100 / (1 + Math.exp(-(a.scored-30) / 6)))));
-  const both20 = Math.max(3, Math.min(95, Math.round(pctHome20 * pctAway20 / 100)));
-  const either30 = Math.max(3, Math.min(95, Math.round(100 - (100-pctHome30)*(100-pctAway30)/100)));
-  return {
-    homeWin, awayWin, over35: pctOver(35), over42: pctOver(42),
-    over49: pctOver(49), over55: pctOver(55),
-    home20: pctHome20, away20: pctAway20, either30, both20,
-    sample: Math.min(h.n, a.n), avgTotal: Math.round(avgTotal)
-  };
-}
 
 function detailHTML(e) {
   const probs = estimateProbabilities(e);
@@ -634,6 +610,7 @@ function persist(){localStorage.setItem("vf_predictions",JSON.stringify(predicti
 function showPage(name){
   document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id===name));
   document.querySelectorAll(".nav-btn").forEach(b=>b.classList.toggle("active",b.dataset.page===name));
+}
 document.addEventListener("click",ev=>{
   const nav=ev.target.closest("[data-page]");if(nav){showPage(nav.dataset.page);return;}
   const go=ev.target.closest("[data-go]");if(go){showPage(go.dataset.go);return;}
