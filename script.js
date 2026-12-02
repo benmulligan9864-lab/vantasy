@@ -634,7 +634,6 @@ function persist(){localStorage.setItem("vf_predictions",JSON.stringify(predicti
 function showPage(name){
   document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id===name));
   document.querySelectorAll(".nav-btn").forEach(b=>b.classList.toggle("active",b.dataset.page===name));
-}
 document.addEventListener("click",ev=>{
   const nav=ev.target.closest("[data-page]");if(nav){showPage(nav.dataset.page);return;}
   const go=ev.target.closest("[data-go]");if(go){showPage(go.dataset.go);return;}
