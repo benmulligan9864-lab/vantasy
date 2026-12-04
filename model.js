@@ -10,7 +10,11 @@
     NFL: { base: 21, homeAdv: 2, winScale: 10, totals: [35, 42, 49, 55], teamLines: [20, 30], unit: "points" },
     AFL: { base: 85, homeAdv: 6, winScale: 40, totals: [150, 165, 180, 195], teamLines: [80, 100], unit: "points" },
     "College Football": { base: 28, homeAdv: 3, winScale: 13, totals: [45, 52, 59, 66], teamLines: [24, 35], unit: "points" },
-    NHL: { base: 3, homeAdv: 0.2, winScale: 1.5, totals: [4.5, 5.5, 6.5], teamLines: [3, 4], unit: "goals" }
+    NHL: { base: 3, homeAdv: 0.2, winScale: 1.5, totals: [4.5, 5.5, 6.5], teamLines: [3, 4], unit: "goals" },
+    NBA: { base: 113, homeAdv: 2.5, winScale: 9, totals: [200, 215, 225, 235], teamLines: [105, 115], unit: "points" },
+    NRL: { base: 22, homeAdv: 2, winScale: 12, totals: [34, 40, 46, 52], teamLines: [18, 26], unit: "points" },
+    "Premier League": { base: 1.4, homeAdv: 0.2, winScale: 1.2, totals: [1.5, 2.5, 3.5], teamLines: [1, 2], unit: "goals", soccer: true },
+    "A-League": { base: 1.5, homeAdv: 0.2, winScale: 1.2, totals: [1.5, 2.5, 3.5], teamLines: [1, 2], unit: "goals", soccer: true }
   };
   const FIXED = { exact: 25, margin: 10, total: 12 }; // fixed payout multipliers
   const PAYOUT_RATE = 0.95;
@@ -52,11 +56,55 @@
     };
   }
 
+  // Soccer: independent Poisson goals give win / draw / lose and goal markets.
+  function soccer(e, cfg, h, a) {
+    const hExp = Math.max(0.3, ((h.scored + a.allowed) / 2) * 1.1), aExp = Math.max(0.3, ((a.scored + h.allowed) / 2) * 0.92);
+    const pois = (l, k) => { let p = Math.exp(-l); for (let i = 1; i <= k; i++) p *= l / i; return p; };
+    const N = 10;
+    let hw = 0, dr = 0, aw = 0;
+    const tot = Array(2 * N + 1).fill(0), hg = Array(N + 1).fill(0), ag = Array(N + 1).fill(0);
+    for (let i = 0; i <= N; i++) for (let j = 0; j <= N; j++) {
+      const p = pois(hExp, i) * pois(aExp, j);
+      if (i > j) hw += p; else if (i === j) dr += p; else aw += p;
+      tot[i + j] += p; hg[i] += p; ag[j] += p;
+    }
+    const sum = hw + dr + aw; hw /= sum; dr /= sum; aw /= sum;
+    const P = x => Math.max(3, Math.min(95, Math.round(x * 100)));
+    const over = l => 1 - tot.reduce((t, p, g) => t + (g <= l ? p : 0), 0) / sum;
+    const atLeast = (arr, n) => 1 - arr.reduce((t, p, g) => t + (g < n ? p : 0), 0) / sum;
+    const [t0, t1] = cfg.teamLines;
+    const h0 = atLeast(hg, t0), a0 = atLeast(ag, t0), h1 = atLeast(hg, t1), a1 = atLeast(ag, t1);
+    let homeWin = P(hw), drawPct = P(dr), awayWin = P(aw);
+    const fix = 100 - homeWin - drawPct - awayWin; // keep the three adding to 100
+    if (fix) { const m = Math.max(homeWin, drawPct, awayWin); if (m === homeWin) homeWin += fix; else if (m === awayWin) awayWin += fix; else drawPct += fix; }
+    const markets = [
+      { id: "winH", label: `${e.home} wins`, pct: homeWin },
+      { id: "draw", label: "Draw", pct: drawPct },
+      { id: "winA", label: `${e.away} wins`, pct: awayWin },
+      ...cfg.totals.map(l => ({ id: `over${l}`, label: `Total goals over ${l}`, pct: P(over(Math.floor(l))) })),
+      { id: "homeT", label: `${e.home} scores ${t0}+`, pct: P(h0) },
+      { id: "awayT", label: `${e.away} scores ${t0}+`, pct: P(a0) },
+      { id: "eitherB", label: `Either team scores ${t1}+`, pct: P(1 - (1 - h1) * (1 - a1)) },
+      { id: "bothT", label: `Both teams score ${t0}+`, pct: P(h0 * a0) }
+    ];
+    const none = !h.n && !a.n;
+    return {
+      homeWin, drawPct, awayWin, markets,
+      title: `${e.league.toUpperCase()} MATCH ESTIMATES`,
+      description: none
+        ? "No completed matches are loaded for these teams yet, so these are league-average estimates. They are estimates, not guarantees."
+        : `Based on completed matches loaded: ${h.n} for ${e.home} and ${a.n} for ${e.away}. A draw is a separate result. These are estimates, not guarantees.`,
+      items: markets.map(m => [m.label, m.pct, oddsFromPct(m.pct)]),
+      stats: { home: h, away: a }
+    };
+  }
+
   function estimate(e, events) {
     if (e.league === "Boxing") return boxing(e);
     const cfg = CFG[e.league];
     if (!cfg) return null;
     const h = teamStats(events, e.league, e.home, cfg), a = teamStats(events, e.league, e.away, cfg);
+    if (cfg.soccer) return soccer(e, cfg, h, a);
     const k = cfg.winScale * 1.2;
     const diff = ((h.scored - h.allowed) + (h.winPct - 0.5) * k + cfg.homeAdv) - ((a.scored - a.allowed) + (a.winPct - 0.5) * k);
     const homeWin = pct(diff / cfg.winScale), awayWin = 100 - homeWin;
@@ -92,9 +140,10 @@
   function quote(e, events, type, value) {
     value = value || {};
     if (type === "winner") {
-      if (value.winner !== e.home && value.winner !== e.away) return null;
       const est = estimate(e, events);
       if (!est) return null;
+      if (value.winner === "Draw" && est.drawPct != null) return { label: "Result: Draw", pct: est.drawPct, odds: oddsFromPct(est.drawPct), key: "winner:Draw" };
+      if (value.winner !== e.home && value.winner !== e.away) return null;
       const p = value.winner === e.home ? est.homeWin : est.awayWin;
       return { label: `Winner: ${value.winner}`, pct: p, odds: oddsFromPct(p), key: `winner:${value.winner}` };
     }
@@ -123,6 +172,7 @@
 
   function marketOutcome(id, e) {
     const cfg = CFG[e.league], H = e.homeScore, A = e.awayScore;
+    if (id === "draw") return H === A;
     if (id === "winH") return H > A;
     if (id === "winA") return A > H;
     if (id.startsWith("over")) return H + A > Number(id.slice(4));

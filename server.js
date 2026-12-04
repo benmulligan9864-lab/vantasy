@@ -15,8 +15,15 @@ const CFBD_KEY = process.env.CFBD_API_KEY || "";      // optional: enables colle
 const TRUST_PROXY = process.env.TRUST_PROXY === "1";   // set to 1 when hosted behind a proxy
 const CACHE_MS = 60 * 1000;
 const START_CREDITS = 1000, MIN_STAKE = 1, MAX_STAKE = 250, SESSION_MS = 30 * 864e5, VOID_AFTER_MS = 7 * 864e5;
+const DAILY_BONUS = Number(process.env.DAILY_BONUS) || 100;   // credits for the first visit of each calendar day
+const BONUS_TZ = process.env.BONUS_TZ || "Australia/Melbourne"; // timezone that decides when "a new day" starts
 const ESPN = "https://site.api.espn.com/apis/site/v2/sports/";
-const ESPN_PATH = { NFL: "football/nfl", NHL: "hockey/nhl", "College Football": "football/college-football", AFL: "australian-football/afl" };
+const ESPN_PATH = { NFL: "football/nfl", NHL: "hockey/nhl", "College Football": "football/college-football", AFL: "australian-football/afl",
+  NBA: "basketball/nba", "Premier League": "soccer/eng.1", "A-League": "soccer/aus.1", NRL: "rugby-league/3" };
+const SLUG = { NFL: "nfl", NHL: "nhl", NBA: "nba", "Premier League": "epl", "A-League": "aleague", NRL: "nrl" };
+const STREAK_STEP = Number(process.env.STREAK_STEP) || 10, STREAK_MAX = Number(process.env.STREAK_MAX_BONUS) || 200, COMBO_MAX_ODDS = 200;
+const RESEND_KEY = process.env.RESEND_API_KEY || "", MAIL_FROM = process.env.MAIL_FROM || "Vantasy <onboarding@resend.dev>";
+const SITE_URL = (process.env.SITE_URL || "").replace(/\/$/, "");
 
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
 
@@ -24,7 +31,7 @@ class HttpError extends Error { constructor(status, message) { super(message); t
 // The whole game state is kept in memory and saved after every change.
 // Storage is either a JSON file (DATA_DIR) or Postgres (DATABASE_URL). Use Postgres or a Render disk
 // in production, because a plain Render web service wipes its files whenever it restarts.
-let db = { users: {}, names: {}, sessions: {}, picks: [], leagues: [] };
+let db = { users: {}, names: {}, sessions: {}, picks: [], leagues: [], champions: [], resets: {} };
 const DATABASE_URL = process.env.DATABASE_URL || "";
 const storage = { mode: DATABASE_URL ? "postgres" : "file", persistent: !!DATABASE_URL, warning: "" };
 let pool = null, dirty = false, writing = false;
@@ -67,6 +74,10 @@ function saveDb() {
 }
 async function drainDb() { for (let i = 0; i < 100 && (dirty || writing); i++) await new Promise(r => setTimeout(r, 50)); }
 const round2 = n => Math.round(n * 100) / 100;
+function dayKey(ts = Date.now()) {
+  try { return new Intl.DateTimeFormat("en-CA", { timeZone: BONUS_TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ts)); }
+  catch { return new Date(ts).toISOString().slice(0, 10); }
+}
 
 // ---------- http helpers ----------
 const SECURITY = {
@@ -128,15 +139,111 @@ function pendingStakes() {
   return m;
 }
 function publicUser(u, pend = pendingStakes()) {
-  return { id: u.id, username: u.username, credits: round2(u.credits), total: round2(u.credits + (pend[u.id] || 0)) };
+  return { id: u.id, username: u.username, credits: round2(u.credits), total: round2(u.credits + (pend[u.id] || 0)), streak: u.streak || 0 };
 }
 function board(userIds) {
   const pend = pendingStakes(), stats = {};
   db.picks.forEach(p => { const s = stats[p.userId] || (stats[p.userId] = { picks: 0, won: 0 }); s.picks++; if (p.status === "won") s.won++; });
   return userIds.map(id => db.users[id]).filter(Boolean)
-    .map(u => ({ username: u.username, total: round2(u.credits + (pend[u.id] || 0)), credits: round2(u.credits), picks: (stats[u.id] || {}).picks || 0, won: (stats[u.id] || {}).won || 0, id: u.id }))
+    .map(u => ({ username: u.username, total: round2(u.credits + (pend[u.id] || 0)), credits: round2(u.credits), picks: (stats[u.id] || {}).picks || 0, won: (stats[u.id] || {}).won || 0, titles: titlesOf(u.id), id: u.id }))
     .sort((a, b) => b.total - a.total || a.username.localeCompare(b.username))
     .map((r, i) => ({ ...r, rank: i + 1 }));
+}
+
+// ---------- streaks, notifications, achievements, leaderboard periods ----------
+const isFinal = e => !!e && e.status === "finished" && Number.isFinite(e.homeScore) && Number.isFinite(e.awayScore);
+function prevDay(key) { const d = new Date(key + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() - 1); return d.toISOString().slice(0, 10); }
+function weekStart(dk) { const d = new Date(dk + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7)); return d.toISOString().slice(0, 10); } // Monday
+const periodKeyOf = (ts, kind) => { const dk = dayKey(ts); return kind === "week" ? weekStart(dk) : dk.slice(0, 7); };
+function notify(user, text) {
+  (user.notifications = user.notifications || []).push({ id: crypto.randomUUID(), text, at: Date.now(), read: false });
+  if (user.notifications.length > 60) user.notifications.splice(0, user.notifications.length - 60);
+}
+// Daily bonus: 100 credits, growing by 10 for each consecutive day (up to 200). Returns { bonus, streak } or null if already claimed today.
+function claimDailyBonus(user) {
+  const today = dayKey();
+  if (user.lastBonusDay === today) return null;
+  user.streak = user.lastBonusDay === prevDay(today) ? (user.streak || 0) + 1 : 1;
+  user.lastBonusDay = today;
+  const bonus = Math.min(STREAK_MAX, DAILY_BONUS + (user.streak - 1) * STREAK_STEP);
+  user.credits = round2(user.credits + bonus);
+  checkAchievements(user);
+  saveDb();
+  return { bonus, streak: user.streak };
+}
+const userPicks = id => db.picks.filter(p => p.userId === id);
+function userStats(user) {
+  const picks = userPicks(user.id), settled = picks.filter(p => p.status === "won" || p.status === "lost").sort((a, b) => a.settledAt - b.settledAt);
+  let best = 0, run = 0, net = 0;
+  settled.forEach(p => { if (p.status === "won") { run++; best = Math.max(best, run); net += p.payout - p.stake; } else { run = 0; net -= p.stake; } });
+  const won = settled.filter(p => p.status === "won"), leagues = {};
+  picks.forEach(p => { if (!p.legs) leagues[p.league] = (leagues[p.league] || 0) + 1; });
+  const fav = Object.entries(leagues).sort((a, b) => b[1] - a[1])[0];
+  return { picks: picks.length, settled: settled.length, won: won.length, lost: settled.length - won.length, winRate: settled.length ? Math.round(100 * won.length / settled.length) : null,
+    net: round2(net), bestWinStreak: best, combos: picks.filter(p => p.legs).length, favourite: fav ? fav[0] : null,
+    underdogWin: won.some(p => !p.legs && p.odds >= 3), comboWin: won.some(p => !!p.legs), bigWin: won.some(p => p.payout >= 500), inLeague: db.leagues.some(l => l.members.includes(user.id)) };
+}
+const BADGES = [
+  { id: "first_pick", name: "First pick", desc: "Place your first pick", reward: 25, test: s => s.picks >= 1 },
+  { id: "first_win", name: "First win", desc: "Win a pick", reward: 25, test: s => s.won >= 1 },
+  { id: "hot5", name: "Called 5 in a row", desc: "Win 5 picks in a row", reward: 100, test: s => s.bestWinStreak >= 5 },
+  { id: "underdog", name: "Backed an underdog", desc: "Win a single pick that pays 3× or more", reward: 50, test: s => s.underdogWin },
+  { id: "combo_win", name: "Combo king", desc: "Win a combo ticket", reward: 100, test: s => s.comboWin },
+  { id: "big_win", name: "Big win", desc: "Win 500+ credits on one pick", reward: 100, test: s => s.bigWin },
+  { id: "login7", name: "Seven-day streak", desc: "Log in 7 days in a row", reward: 100, test: (s, u) => (u.streak || 0) >= 7 },
+  { id: "league", name: "Team player", desc: "Join or create a friends league", reward: 25, test: s => s.inLeague }
+];
+const GOALS = [
+  { id: "place5", name: "Place 5 picks", target: 5, reward: 30, progress: w => w.placed },
+  { id: "win3", name: "Win 3 picks", target: 3, reward: 50, progress: w => w.won },
+  { id: "sports3", name: "Pick across 3 different sports", target: 3, reward: 40, progress: w => w.sports }
+];
+function weekProgress(user, wk) {
+  const mine = userPicks(user.id), placed = mine.filter(p => weekStart(dayKey(p.createdAt)) === wk), sports = new Set();
+  placed.forEach(p => p.legs ? p.legs.forEach(l => sports.add(l.league)) : sports.add(p.league));
+  return { placed: placed.length, sports: sports.size, won: mine.filter(p => p.status === "won" && p.settledAt && weekStart(dayKey(p.settledAt)) === wk).length };
+}
+// Awards any newly earned badges and weekly goals (each pays credits once). The caller saves the database.
+function checkAchievements(user) {
+  const s = userStats(user), wk = weekStart(dayKey()), w = weekProgress(user, wk);
+  user.badges = user.badges || {}; user.goalsDone = user.goalsDone || {};
+  BADGES.forEach(b => { if (!user.badges[b.id] && b.test(s, user)) { user.badges[b.id] = Date.now(); user.credits = round2(user.credits + b.reward); notify(user, `Badge unlocked: ${b.name} (+${b.reward} credits)`); } });
+  GOALS.forEach(g => { const k = `${wk}:${g.id}`; if (!user.goalsDone[k] && g.progress(w) >= g.target) { user.goalsDone[k] = Date.now(); user.credits = round2(user.credits + g.reward); notify(user, `Weekly goal complete: ${g.name} (+${g.reward} credits)`); } });
+}
+const titlesOf = id => db.champions.filter(c => c.userId === id).length;
+// Net profit per user from picks settled in one week or month. Daily bonuses and badge rewards are not counted.
+function periodBoard(kind, key) {
+  const rows = {};
+  db.picks.forEach(p => {
+    if ((p.status !== "won" && p.status !== "lost") || !p.settledAt || periodKeyOf(p.settledAt, kind) !== key) return;
+    const r = rows[p.userId] || (rows[p.userId] = { net: 0, settled: 0, won: 0 });
+    r.settled++;
+    if (p.status === "won") { r.won++; r.net += p.payout - p.stake; } else r.net -= p.stake;
+  });
+  return rows;
+}
+function rankedPeriod(kind, ids) {
+  const key = periodKeyOf(Date.now(), kind), rows = periodBoard(kind, key);
+  const list = (ids || Object.keys(rows)).filter(id => db.users[id]).map(id => { const r = rows[id] || { net: 0, settled: 0, won: 0 };
+    return { id, username: db.users[id].username, net: round2(r.net), settled: r.settled, won: r.won, titles: titlesOf(id) }; })
+    .sort((a, b) => b.net - a.net || b.settled - a.settled || a.username.localeCompare(b.username));
+  return { key, rows: list.map((r, i) => ({ ...r, rank: i + 1 })) };
+}
+// When a week or month ends, the player with the best net profit becomes its champion and gets a title.
+function recordChampions() {
+  let changed = false;
+  ["week", "month"].forEach(kind => {
+    const cur = periodKeyOf(Date.now(), kind), keys = new Set();
+    db.picks.forEach(p => { if (p.settledAt && (p.status === "won" || p.status === "lost")) { const k = periodKeyOf(p.settledAt, kind); if (k < cur) keys.add(k); } });
+    keys.forEach(k => {
+      if (db.champions.some(c => c.kind === kind && c.key === k)) return;
+      const top = Object.entries(periodBoard(kind, k)).sort((a, b) => b[1].net - a[1].net)[0], win = top && top[1].net > 0 && db.users[top[0]];
+      db.champions.push({ kind, key: k, userId: win ? top[0] : null, net: top ? round2(top[1].net) : 0, at: Date.now() });
+      if (win) notify(db.users[top[0]], `You won the ${kind === "week" ? "weekly" : "monthly"} leaderboard (${k})!`);
+      changed = true;
+    });
+  });
+  if (changed) saveDb();
 }
 
 // ---------- sports data ----------
@@ -170,14 +277,14 @@ function espnEvent(league, ev) {
   const st = ev.status?.type || {};
   const status = st.state === "post" ? "finished" : st.state === "in" ? "live" : st.state === "pre" ? "upcoming"
     : normaliseStatus(`${st.name || ""} ${st.description || ""}`, st.completed ? 100 : 0);
-  const key = league === "NFL" ? "nfl" : "nhl";
+  const key = SLUG[league] || "x";
   const out = {
     id: `${key}-${ev.id}`, sourceId: ev.id, league, sport: league,
     home: h.team?.displayName || h.team?.name || "Home team", away: a.team?.displayName || a.team?.name || "Away team",
     homeAbbr: h.team?.abbreviation || "", awayAbbr: a.team?.abbreviation || "", homeId: h.team?.id || null, awayId: a.team?.id || null,
     homeLogo: h.team?.logo || null, awayLogo: a.team?.logo || null,
     date: ev.date, startMs: Date.parse(ev.date) || null, venue: comp.venue?.fullName || "Venue not listed",
-    round: league === "NFL" ? (ev.week?.number ? `Week ${ev.week.number}` : "NFL") : (ev.season?.name || "NHL"),
+    round: league === "NFL" ? (ev.week?.number ? `Week ${ev.week.number}` : "NFL") : (ev.season?.name || league),
     status, statusText: st.detail || st.description || status,
     homeScore: status === "upcoming" ? null : num(h.score), awayScore: status === "upcoming" ? null : num(a.score), source: "ESPN"
   };
@@ -261,52 +368,100 @@ async function loadBoxing() {
   });
 }
 
-const LOADERS = { AFL: loadAfl, NFL: loadNfl, NHL: loadNhl, "College Football": loadCfb, Boxing: loadBoxing };
+function seasonStart(league) {
+  const n = new Date(), y = n.getUTCFullYear(), m = n.getUTCMonth();
+  const t = { NBA: [m >= 8 ? y : y - 1, "10"], "Premier League": [m >= 6 ? y : y - 1, "08"], "A-League": [m >= 8 ? y : y - 1, "10"], NRL: [y, "03"] }[league];
+  return `${t[0]}${t[1]}01`;
+}
+async function loadEspnLeague(league) {
+  const end = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10).replace(/-/g, "");
+  const base = `${ESPN}${ESPN_PATH[league]}/scoreboard?limit=1000`;
+  let d;
+  try { d = await fetchJson(`${base}&dates=${seasonStart(league)}-${end}`); } catch { d = await fetchJson(base); }
+  return (d.events || []).map(e => espnEvent(league, e));
+}
+const LOADERS = { AFL: loadAfl, NFL: loadNfl, NHL: loadNhl, NBA: () => loadEspnLeague("NBA"), "Premier League": () => loadEspnLeague("Premier League"),
+  "A-League": () => loadEspnLeague("A-League"), NRL: () => loadEspnLeague("NRL"), "College Football": loadCfb, Boxing: loadBoxing };
 let eventState = { list: [], feeds: {}, at: 0 }, inflight = null;
+const feedAt = {};
+// Live leagues refresh every 30s (AFL 60s), leagues with a game starting soon every minute, everything else every 5 minutes.
+function ttlFor(league) {
+  if (league === "Boxing") return 30 * 60e3;
+  const ev = eventState.list.filter(e => e.league === league), now = Date.now();
+  if (ev.some(e => e.status === "live")) return league === "AFL" ? 60e3 : 30e3;
+  if (ev.some(e => e.status === "upcoming" && e.startMs && Math.abs(e.startMs - now) < 3 * 3600e3)) return 60e3;
+  return 5 * 60e3;
+}
+const feedDue = n => !feedAt[n] || Date.now() - feedAt[n] >= ttlFor(n);
 async function refreshEvents() {
-  const names = Object.keys(LOADERS);
+  const names = Object.keys(LOADERS).filter(feedDue);
   const results = await Promise.allSettled(names.map(n => LOADERS[n]()));
-  let list = [];
   names.forEach((n, i) => {
+    feedAt[n] = Date.now();
     const r = results[i];
-    if (r.status === "fulfilled") { eventState.feeds[n] = { ok: true, count: r.value.length, at: Date.now() }; list = list.concat(r.value); }
-    else {
-      eventState.feeds[n] = { ok: false, error: r.reason.message, count: 0, at: Date.now() };
-      list = list.concat(eventState.list.filter(e => e.league === n)); // keep last good data
-    }
+    if (r.status === "fulfilled") { eventState.feeds[n] = { ok: true, count: r.value.length, at: Date.now() }; eventState.list = eventState.list.filter(e => e.league !== n).concat(r.value); }
+    else eventState.feeds[n] = { ok: false, error: r.reason.message, count: 0, at: Date.now() }; // keeps the last good data
   });
   const rank = { live: 0, upcoming: 1, finished: 2 };
-  eventState.list = list.sort((a, b) => (rank[a.status] - rank[b.status]) || (new Date(a.date || 0) - new Date(b.date || 0)));
+  eventState.list.sort((a, b) => (rank[a.status] - rank[b.status]) || (new Date(a.date || 0) - new Date(b.date || 0)));
   eventState.at = Date.now();
 }
 async function getEvents() {
-  if (Date.now() - eventState.at < CACHE_MS) return eventState;
-  if (!inflight) inflight = refreshEvents().finally(() => { inflight = null; });
-  await inflight;
+  if (Object.keys(LOADERS).some(feedDue)) {
+    if (!inflight) inflight = refreshEvents().finally(() => { inflight = null; });
+    await inflight;
+  }
   return eventState;
 }
 const canPick = e => e.league !== "Boxing" && e.status === "upcoming" && (e.startMs == null || e.startMs > Date.now());
 
 // ---------- settlement ----------
 let settling = false;
+function settleCombo(p, user, map, now) {
+  let changed = false;
+  p.legs.forEach(l => {
+    if (l.status !== "pending") return;
+    const e = map.get(l.eventId);
+    if (isFinal(e)) { l.status = Model.grade(l, e) ? "won" : "lost"; changed = true; }
+    else if (l.startMs && now - l.startMs > VOID_AFTER_MS && (!e || e.status !== "live")) { l.status = "void"; changed = true; }
+  });
+  const lost = p.legs.some(l => l.status === "lost");
+  if (!lost && p.legs.some(l => l.status === "pending")) return changed;
+  const wins = p.legs.filter(l => l.status === "won");
+  if (lost) { p.status = "lost"; p.payout = 0; notify(user, `Combo lost: ${p.label}`); }
+  else if (!wins.length) { p.status = "void"; p.payout = p.stake; user.credits = round2(user.credits + p.stake); notify(user, `Combo refunded: ${p.label}`); }
+  else {
+    p.odds = Math.min(COMBO_MAX_ODDS, round2(wins.reduce((t, l) => t * l.odds, 1))); p.status = "won"; p.payout = round2(p.stake * p.odds);
+    user.credits = round2(user.credits + p.payout); notify(user, `Combo won! +${p.payout} credits (${p.label})`);
+  }
+  p.settledAt = now;
+  return true;
+}
 async function settle() {
   if (settling) return;
   settling = true;
   try {
-    const { list } = await getEvents(), map = new Map(list.map(e => [e.id, e])), now = Date.now();
+    const { list } = await getEvents(), map = new Map(list.map(e => [e.id, e])), now = Date.now(), touched = new Set();
     let changed = false;
     for (const p of db.picks) {
       if (p.status !== "pending") continue;
-      const e = map.get(p.eventId), user = db.users[p.userId];
+      const user = db.users[p.userId];
       if (!user) continue;
-      if (e && e.status === "finished" && Number.isFinite(e.homeScore) && Number.isFinite(e.awayScore)) {
+      if (p.legs) { if (settleCombo(p, user, map, now)) { changed = true; touched.add(user.id); } continue; }
+      const e = map.get(p.eventId);
+      if (isFinal(e)) {
         const win = Model.grade(p, e);
-        p.status = win ? "won" : "lost"; p.payout = win ? round2(p.stake * p.odds) : 0;
-        user.credits = round2(user.credits + p.payout); p.settledAt = now; changed = true;
+        p.status = win ? "won" : "lost"; p.payout = win ? round2(p.stake * p.odds) : 0; user.credits = round2(user.credits + p.payout); p.settledAt = now;
+        notify(user, win ? `Your pick won! +${p.payout} credits: ${p.label} (${p.match})` : `Your pick lost: ${p.label} (${p.match})`);
+        changed = true; touched.add(user.id);
       } else if (p.startMs && now - p.startMs > VOID_AFTER_MS && (!e || e.status !== "live")) {
-        p.status = "void"; p.payout = p.stake; user.credits = round2(user.credits + p.stake); p.settledAt = now; changed = true;
+        p.status = "void"; p.payout = p.stake; user.credits = round2(user.credits + p.stake); p.settledAt = now;
+        notify(user, `Pick refunded (match not completed): ${p.label} (${p.match})`);
+        changed = true; touched.add(user.id);
       }
     }
+    touched.forEach(id => checkAchievements(db.users[id]));
+    recordChampions();
     if (changed) saveDb();
   } catch (e) { console.error("Settlement error:", e.message); }
   finally { settling = false; }
@@ -371,6 +526,24 @@ async function buildLineup(e) {
   return out;
 }
 
+// ---------- live play-by-play (ESPN) ----------
+const playsCache = new Map();
+function extractPlays(sm) {
+  let plays = [];
+  if (Array.isArray(sm.plays)) plays = sm.plays;
+  else if (sm.drives) [...(sm.drives.previous || []), ...(sm.drives.current ? [sm.drives.current] : [])].forEach(d => plays.push(...(d.plays || [])));
+  if (!plays.length && Array.isArray(sm.keyEvents)) plays = sm.keyEvents;
+  return plays.map(p => ({ text: String(p.text || p.shortText || "").slice(0, 240), clock: p.clock?.displayValue || "", period: p.period?.number || p.period?.displayValue || "", scoring: !!(p.scoringPlay || p.scoreValue) }))
+    .filter(p => p.text).slice(-25).reverse();
+}
+async function buildPlays(e) {
+  const sport = ESPN_PATH[e.league];
+  if (!sport) return [];
+  let id = e.sourceId;
+  if (e.league === "AFL") { const ev = await findAflEspnEvent(e); if (!ev) return []; id = ev.id; }
+  return extractPlays(await fetchJson(`${ESPN}${sport}/summary?event=${encodeURIComponent(id)}`));
+}
+
 // ---------- routes ----------
 const routes = [];
 const route = (method, pattern, handler, auth = false) => routes.push({ method, pattern, handler, auth });
@@ -385,39 +558,129 @@ function match(pattern, pathname) {
   return params;
 }
 const clean = (s, max) => String(s ?? "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, max);
+const validEmail = e => e.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
+const userByName = n => db.users[db.names[String(n || "").toLowerCase()]];
+async function setPassword(user, pw) {
+  if (pw.length < 8 || pw.length > 200) throw new HttpError(400, "Password must be at least 8 characters.");
+  user.salt = crypto.randomBytes(16).toString("hex"); user.hash = (await scrypt(pw, user.salt)).toString("hex");
+}
+async function passwordOk(user, pw) {
+  const h = await scrypt(String(pw || "").slice(0, 200), user ? user.salt : "0".repeat(32));
+  return !!user && crypto.timingSafeEqual(h, Buffer.from(user.hash, "hex"));
+}
+function killSessions(userId, keep) { Object.keys(db.sessions).forEach(h => { if (db.sessions[h].userId === userId && h !== keep) delete db.sessions[h]; }); }
+const normCode = c => String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+function newRecoveryCode(user) {
+  const A = "ABCDEFGHJKMNPQRSTUVWXYZ23456789", code = Array.from({ length: 16 }, () => A[crypto.randomInt(A.length)]).join("");
+  user.recoveryHash = sha(code);
+  return code.match(/.{4}/g).join("-");
+}
+const recoveryOk = (user, code) => !!(user && user.recoveryHash) && crypto.timingSafeEqual(Buffer.from(sha(normCode(code)), "hex"), Buffer.from(user.recoveryHash, "hex"));
+const emailEnabled = () => !!(RESEND_KEY && SITE_URL);
+async function sendMail(to, subject, text) {
+  const r = await fetch("https://api.resend.com/emails", { method: "POST", headers: { Authorization: `Bearer ${RESEND_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ from: MAIL_FROM, to: [to], subject, text }), signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error(`Email service returned HTTP ${r.status}`);
+}
+function checkStake(user, stakeIn) {
+  const stake = Number(stakeIn);
+  if (!Number.isInteger(stake) || stake < MIN_STAKE || stake > MAX_STAKE) throw new HttpError(400, `Stake must be a whole number from ${MIN_STAKE} to ${MAX_STAKE} credits.`);
+  if (stake > user.credits) throw new HttpError(400, `You only have ${round2(user.credits)} credits.`);
+  return stake;
+}
+const myCookieHash = req => { const t = cookies(req).vsid; return t ? sha(t) : null; };
 
+/* ----- accounts ----- */
 route("POST", "/api/register", async ({ req, res, body, ip }) => {
   rateLimit(ip);
-  const username = clean(body.username, 20), password = String(body.password || "");
+  const username = clean(body.username, 20), password = String(body.password || ""), email = String(body.email || "").trim().toLowerCase();
   if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) throw new HttpError(400, "Username must be 3–20 letters, numbers or underscores.");
-  if (password.length < 8 || password.length > 200) throw new HttpError(400, "Password must be at least 8 characters.");
+  if (email && !validEmail(email)) throw new HttpError(400, "That email address doesn't look right.");
   if (db.names[username.toLowerCase()]) throw new HttpError(409, "That username is taken.");
-  const salt = crypto.randomBytes(16).toString("hex");
-  const user = { id: crypto.randomUUID(), username, salt, hash: (await scrypt(password, salt)).toString("hex"), credits: START_CREDITS, createdAt: Date.now() };
+  const user = { id: crypto.randomUUID(), username, credits: START_CREDITS, lastBonusDay: dayKey(), streak: 1, email, badges: {}, goalsDone: {}, notifications: [], createdAt: Date.now() };
+  await setPassword(user, password);
   if (db.names[username.toLowerCase()]) throw new HttpError(409, "That username is taken.");
+  const recoveryCode = newRecoveryCode(user);
   db.users[user.id] = user; db.names[username.toLowerCase()] = user.id;
-  startSession(req, res, user, 201, { user: publicUser(user), bonus: START_CREDITS });
+  startSession(req, res, user, 201, { user: publicUser(user), bonus: START_CREDITS, recoveryCode });
 });
 route("POST", "/api/login", async ({ req, res, body, ip }) => {
   rateLimit(ip);
-  const user = db.users[db.names[String(body.username || "").toLowerCase()]];
-  const salt = user ? user.salt : "0".repeat(32);
-  const hash = await scrypt(String(body.password || "").slice(0, 200), salt);
-  if (!user || !crypto.timingSafeEqual(hash, Buffer.from(user.hash, "hex"))) throw new HttpError(401, "Username or password is incorrect.");
-  startSession(req, res, user, 200, { user: publicUser(user) });
+  const user = userByName(body.username);
+  if (!(await passwordOk(user, body.password))) throw new HttpError(401, "Username or password is incorrect.");
+  const c = claimDailyBonus(user);
+  startSession(req, res, user, 200, { user: publicUser(user), ...(c ? { dailyBonus: c.bonus, streak: c.streak } : {}) });
 });
 route("POST", "/api/logout", ({ req, res }) => {
-  const t = cookies(req).vsid;
-  if (t && db.sessions[sha(t)]) { delete db.sessions[sha(t)]; saveDb(); }
+  const h = myCookieHash(req);
+  if (h && db.sessions[h]) { delete db.sessions[h]; saveDb(); }
   send(res, 200, { ok: true }, undefined, { "Set-Cookie": "vsid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" });
 });
-route("GET", "/api/me", ({ res, user }) => send(res, 200, { user: user ? publicUser(user) : null }));
+route("GET", "/api/me", ({ res, user }) => {
+  if (!user) return send(res, 200, { user: null });
+  const c = claimDailyBonus(user), unread = (user.notifications || []).filter(n => !n.read);
+  if (unread.length) { unread.forEach(n => { n.read = true; }); saveDb(); }
+  send(res, 200, { user: publicUser(user), ...(c ? { dailyBonus: c.bonus, streak: c.streak } : {}), notifications: unread.slice(-6).map(n => n.text), hasEmail: !!user.email });
+});
+route("GET", "/api/config", ({ res }) => send(res, 200, { emailReset: emailEnabled(), leagues: Object.keys(LOADERS), cfbEnabled: !!CFBD_KEY,
+  dailyBonus: { base: DAILY_BONUS, step: STREAK_STEP, max: STREAK_MAX }, limits: { min: MIN_STAKE, max: MAX_STAKE } }));
 route("GET", "/api/health", ({ res }) => send(res, 200, { ok: true, storage: storage.mode, persistent: storage.persistent, warning: storage.warning }));
 
+route("POST", "/api/account/password", async ({ req, res, user, body }) => {
+  if (!(await passwordOk(user, body.current))) throw new HttpError(401, "Your current password is wrong.");
+  await setPassword(user, String(body.password || ""));
+  killSessions(user.id, myCookieHash(req)); saveDb();
+  send(res, 200, { ok: true });
+}, true);
+route("POST", "/api/account/email", async ({ res, user, body }) => {
+  if (!(await passwordOk(user, body.password))) throw new HttpError(401, "Your password is wrong.");
+  const email = String(body.email || "").trim().toLowerCase();
+  if (email && !validEmail(email)) throw new HttpError(400, "That email address doesn't look right.");
+  user.email = email; saveDb();
+  send(res, 200, { ok: true, hasEmail: !!email });
+}, true);
+route("POST", "/api/account/recovery", async ({ res, user, body }) => {
+  if (!(await passwordOk(user, body.password))) throw new HttpError(401, "Your password is wrong.");
+  const recoveryCode = newRecoveryCode(user); saveDb();
+  send(res, 200, { recoveryCode });
+}, true);
+route("POST", "/api/password/recover", async ({ req, res, body, ip }) => {
+  rateLimit(ip + ":recover", 10);
+  const user = userByName(body.username);
+  if (!recoveryOk(user, body.code)) throw new HttpError(401, "That username and recovery code don't match.");
+  await setPassword(user, String(body.password || ""));
+  killSessions(user.id);
+  const recoveryCode = newRecoveryCode(user); // each code works once
+  startSession(req, res, user, 200, { user: publicUser(user), recoveryCode });
+});
+route("POST", "/api/password/forgot", async ({ res, body, ip }) => {
+  rateLimit(ip + ":forgot", 6);
+  if (!emailEnabled()) throw new HttpError(501, "Email reset isn't set up on this server. Use your recovery code instead.");
+  const id = String(body.identifier || "").trim().toLowerCase();
+  const user = userByName(id) || Object.values(db.users).find(u => u.email && u.email === id);
+  if (user && user.email && Date.now() - (user.lastResetAt || 0) > 5 * 60e3) {
+    user.lastResetAt = Date.now();
+    const token = crypto.randomBytes(32).toString("hex");
+    db.resets[sha(token)] = { userId: user.id, expires: Date.now() + 3600e3 }; saveDb();
+    sendMail(user.email, "Reset your Vantasy password", `Hi ${user.username},\n\nUse this link within one hour to choose a new password:\n${SITE_URL}/#reset=${token}\n\nIf you didn't ask for this, you can ignore this email.`)
+      .catch(e => console.error("Reset email failed:", e.message));
+  }
+  send(res, 200, { ok: true, message: "If that account has an email address, a reset link is on its way." });
+});
+route("POST", "/api/password/reset", async ({ req, res, body, ip }) => {
+  rateLimit(ip + ":reset", 10);
+  const key = sha(String(body.token || "")), t = db.resets[key];
+  if (!t || t.expires < Date.now() || !db.users[t.userId]) throw new HttpError(400, "That reset link has expired or was already used.");
+  const user = db.users[t.userId];
+  await setPassword(user, String(body.password || ""));
+  delete db.resets[key]; killSessions(user.id);
+  startSession(req, res, user, 200, { user: publicUser(user) });
+});
+
+/* ----- sports data ----- */
 route("GET", "/api/events", async ({ res }) => {
   const s = await getEvents();
-  send(res, 200, { events: s.list.map(e => ({ ...e, canPick: canPick(e) })), feeds: s.feeds, updated: s.at, cfbEnabled: !!CFBD_KEY,
-    limits: { min: MIN_STAKE, max: MAX_STAKE } });
+  send(res, 200, { events: s.list.map(e => ({ ...e, canPick: canPick(e) })), feeds: s.feeds, updated: s.at, cfbEnabled: !!CFBD_KEY, limits: { min: MIN_STAKE, max: MAX_STAKE } });
 });
 route("GET", "/api/lineup", async ({ res, url }) => {
   const id = url.searchParams.get("eventId") || "";
@@ -430,51 +693,110 @@ route("GET", "/api/lineup", async ({ res, url }) => {
   lineupCache.set(id, { at: Date.now(), value });
   send(res, 200, value);
 });
+route("GET", "/api/plays", async ({ res, url }) => {
+  const id = url.searchParams.get("eventId") || "";
+  const e = (await getEvents()).list.find(x => x.id === id);
+  if (!e) throw new HttpError(404, "Match not found.");
+  if (e.status === "upcoming") return send(res, 200, { plays: [], status: e.status });
+  const hit = playsCache.get(id), ttl = e.status === "live" ? 20e3 : 5 * 60e3;
+  if (hit && Date.now() - hit.at < ttl) return send(res, 200, hit.value);
+  let plays = [];
+  try { plays = await buildPlays(e); } catch { /* feed unavailable */ }
+  const value = { plays, status: e.status, updated: Date.now() };
+  playsCache.set(id, { at: Date.now(), value });
+  send(res, 200, value);
+});
 
-route("GET", "/api/picks", ({ res, user }) => send(res, 200, { picks: db.picks.filter(p => p.userId === user.id).sort((a, b) => b.createdAt - a.createdAt).slice(0, 300).map(({ userId, ...p }) => p) }), true);
+/* ----- picks and combos ----- */
+const outPick = ({ userId, key, ...p }) => p;
+route("GET", "/api/picks", ({ res, user }) => send(res, 200, { picks: userPicks(user.id).sort((a, b) => b.createdAt - a.createdAt).slice(0, 300).map(outPick) }), true);
 route("POST", "/api/picks", async ({ res, user, body }) => {
   const { list } = await getEvents();
   const e = list.find(x => x.id === body.eventId);
   if (!e || !canPick(e)) throw new HttpError(400, "Picks for this match are closed.");
   const q = Model.quote(e, list, body.type, body.value);
   if (!q) throw new HttpError(400, "That pick is not valid.");
-  const stake = Number(body.stake);
-  if (!Number.isInteger(stake) || stake < MIN_STAKE || stake > MAX_STAKE) throw new HttpError(400, `Stake must be a whole number from ${MIN_STAKE} to ${MAX_STAKE} credits.`);
-  if (stake > user.credits) throw new HttpError(400, `You only have ${round2(user.credits)} credits.`);
+  const stake = checkStake(user, body.stake);
   if (db.picks.some(p => p.userId === user.id && p.eventId === e.id && p.status === "pending" && p.key === q.key)) throw new HttpError(409, "You already made that exact pick.");
   user.credits = round2(user.credits - stake);
   const pick = { id: crypto.randomUUID(), userId: user.id, eventId: e.id, league: e.league, match: `${e.home} vs ${e.away}`, type: body.type, value: body.value, key: q.key,
     label: q.label, stake, odds: q.odds, pct: q.pct, status: "pending", payout: 0, createdAt: Date.now(), startMs: e.startMs || Date.parse(e.date) || null };
-  db.picks.push(pick); saveDb();
-  const { userId, ...out } = pick;
-  send(res, 201, { pick: out, user: publicUser(user) });
+  db.picks.push(pick); checkAchievements(user); saveDb();
+  send(res, 201, { pick: outPick(pick), user: publicUser(user) });
+}, true);
+route("POST", "/api/combos", async ({ res, user, body }) => {
+  const { list } = await getEvents(), input = Array.isArray(body.legs) ? body.legs : [];
+  if (input.length < 2 || input.length > 6) throw new HttpError(400, "A combo needs 2 to 6 picks.");
+  const seen = new Set(), legs = [];
+  for (const l of input) {
+    const e = list.find(x => x.id === (l && l.eventId));
+    if (!e || !canPick(e)) throw new HttpError(400, "One of the matches in your combo is closed.");
+    if (seen.has(e.id)) throw new HttpError(400, "Use only one pick per match in a combo.");
+    seen.add(e.id);
+    const q = Model.quote(e, list, l.type, l.value);
+    if (!q) throw new HttpError(400, "One of your combo picks is not valid.");
+    legs.push({ eventId: e.id, league: e.league, match: `${e.home} vs ${e.away}`, type: l.type, value: l.value, key: q.key, label: q.label, odds: q.odds, pct: q.pct, startMs: e.startMs || Date.parse(e.date) || null, status: "pending" });
+  }
+  const stake = checkStake(user, body.stake), key = "combo:" + legs.map(l => `${l.eventId}|${l.key}`).sort().join(",");
+  if (db.picks.some(p => p.userId === user.id && p.status === "pending" && p.key === key)) throw new HttpError(409, "You already placed that exact combo.");
+  user.credits = round2(user.credits - stake);
+  const pick = { id: crypto.randomUUID(), userId: user.id, league: "Combo", type: "combo", legs, key, label: `${legs.length}-leg combo`, match: legs.map(l => l.match).join(" + "), stake,
+    odds: Math.min(COMBO_MAX_ODDS, round2(legs.reduce((t, l) => t * l.odds, 1))), pct: null, status: "pending", payout: 0, createdAt: Date.now(), startMs: Math.min(...legs.map(l => l.startMs || Infinity)) };
+  if (!Number.isFinite(pick.startMs)) pick.startMs = null;
+  db.picks.push(pick); checkAchievements(user); saveDb();
+  send(res, 201, { pick: outPick(pick), user: publicUser(user) });
 }, true);
 route("DELETE", "/api/picks/:id", ({ res, user, params }) => {
   const i = db.picks.findIndex(p => p.id === params.id && p.userId === user.id);
   if (i < 0) throw new HttpError(404, "Pick not found.");
-  const p = db.picks[i], e = eventState.list.find(x => x.id === p.eventId);
-  if (p.status !== "pending" || !e || !canPick(e)) throw new HttpError(400, "This pick is locked because the match has started.");
+  const p = db.picks[i], ids = p.legs ? p.legs.map(l => l.eventId) : [p.eventId];
+  if (p.status !== "pending" || !ids.every(id => { const e = eventState.list.find(x => x.id === id); return e && canPick(e); })) throw new HttpError(400, "This pick is locked because a match has started.");
   user.credits = round2(user.credits + p.stake); db.picks.splice(i, 1); saveDb();
   send(res, 200, { user: publicUser(user) });
 }, true);
 
-route("GET", "/api/leaderboard", ({ res, user }) => {
-  const all = board(Object.keys(db.users)), top = all.slice(0, 50).map(({ id, ...r }) => r);
-  const me = user ? all.find(r => r.id === user.id) : null;
-  send(res, 200, { top, me: me ? { rank: me.rank, total: me.total } : null, players: all.length, updated: Date.now() });
+/* ----- leaderboards, profiles, challenges ----- */
+const champList = () => db.champions.filter(c => c.userId && db.users[c.userId]).slice(-6).reverse().map(c => ({ kind: c.kind, key: c.key, username: db.users[c.userId].username, net: c.net }));
+route("GET", "/api/leaderboard", ({ res, user, url }) => {
+  const period = url.searchParams.get("period");
+  if (period === "week" || period === "month") {
+    const { key, rows } = rankedPeriod(period), me = user ? rows.find(r => r.id === user.id) : null;
+    return send(res, 200, { period, key, top: rows.slice(0, 50).map(({ id, ...r }) => r), me: me ? { rank: me.rank, net: me.net } : null, players: rows.length, champions: champList(), updated: Date.now() });
+  }
+  const all = board(Object.keys(db.users)), me = user ? all.find(r => r.id === user.id) : null;
+  send(res, 200, { period: "all", top: all.slice(0, 50).map(({ id, ...r }) => r), me: me ? { rank: me.rank, total: me.total } : null, players: all.length, champions: champList(), updated: Date.now() });
 });
+route("GET", "/api/profile/:username", ({ res, params }) => {
+  const u = userByName(params.username);
+  if (!u) throw new HttpError(404, "Player not found.");
+  const row = board(Object.keys(db.users)).find(r => r.id === u.id), { inLeague, underdogWin, comboWin, bigWin, ...stats } = userStats(u);
+  const recent = userPicks(u.id).filter(p => ["won", "lost", "void"].includes(p.status)).sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0)).slice(0, 10)
+    .map(p => ({ match: p.match, label: p.label, status: p.status, stake: p.stake, odds: p.odds, payout: p.payout, combo: !!p.legs }));
+  send(res, 200, { username: u.username, joined: u.createdAt, rank: row.rank, total: row.total, streak: u.streak || 0, stats, titles: titlesOf(u.id), recent,
+    badges: Object.entries(u.badges || {}).map(([id, at]) => ({ id, at, name: (BADGES.find(b => b.id === id) || {}).name || id })) });
+});
+route("GET", "/api/challenges", ({ res, user }) => {
+  const wk = weekStart(dayKey()), w = weekProgress(user, wk), done = user.goalsDone || {};
+  send(res, 200, { week: wk, streak: user.streak || 0, nextBonus: Math.min(STREAK_MAX, DAILY_BONUS + (user.streak || 0) * STREAK_STEP),
+    goals: GOALS.map(g => ({ id: g.id, name: g.name, target: g.target, reward: g.reward, progress: Math.min(g.target, g.progress(w)), done: !!done[`${wk}:${g.id}`] })),
+    badges: BADGES.map(b => ({ id: b.id, name: b.name, desc: b.desc, reward: b.reward, earnedAt: (user.badges || {})[b.id] || null })),
+    activity: (user.notifications || []).slice(-20).reverse().map(n => ({ text: n.text, at: n.at })) });
+}, true);
 
+/* ----- friends leagues ----- */
 const mineLeagues = u => db.leagues.filter(l => l.members.includes(u.id));
-const leagueOut = l => ({ id: l.id, name: l.name, code: l.code, members: l.members.length, owner: db.users[l.ownerId]?.username || "" });
-route("GET", "/api/leagues", ({ res, user }) => send(res, 200, { leagues: mineLeagues(user).map(leagueOut) }), true);
+const leagueOut = (l, u) => ({ id: l.id, name: l.name, code: l.code, members: l.members.length, owner: db.users[l.ownerId]?.username || "", isOwner: !!u && l.ownerId === u.id });
+const getLeague = (user, id) => { const l = db.leagues.find(x => x.id === id && x.members.includes(user.id)); if (!l) throw new HttpError(404, "League not found."); return l; };
+const requireOwner = (user, l) => { if (l.ownerId !== user.id) throw new HttpError(403, "Only the league owner can do that."); };
+route("GET", "/api/leagues", ({ res, user }) => send(res, 200, { leagues: mineLeagues(user).map(l => leagueOut(l, user)) }), true);
 route("POST", "/api/leagues", ({ res, user, body }) => {
   const name = clean(body.name, 30);
   if (name.length < 3) throw new HttpError(400, "League name must be at least 3 characters.");
   if (mineLeagues(user).length >= 10) throw new HttpError(400, "You can be in up to 10 leagues.");
   let code; do { code = Array.from({ length: 6 }, () => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[crypto.randomInt(31)]).join(""); } while (db.leagues.some(l => l.code === code));
-  const league = { id: crypto.randomUUID(), name, code, ownerId: user.id, members: [user.id], createdAt: Date.now() };
-  db.leagues.push(league); saveDb();
-  send(res, 201, { league: leagueOut(league) });
+  const league = { id: crypto.randomUUID(), name, code, ownerId: user.id, members: [user.id], messages: [], createdAt: Date.now() };
+  db.leagues.push(league); checkAchievements(user); saveDb();
+  send(res, 201, { league: leagueOut(league, user) });
 }, true);
 route("POST", "/api/leagues/join", ({ res, user, body, ip }) => {
   rateLimit(ip + ":join", 30);
@@ -483,13 +805,18 @@ route("POST", "/api/leagues/join", ({ res, user, body, ip }) => {
   if (league.members.includes(user.id)) throw new HttpError(409, "You are already in that league.");
   if (league.members.length >= 50) throw new HttpError(400, "That league is full (50 players).");
   if (mineLeagues(user).length >= 10) throw new HttpError(400, "You can be in up to 10 leagues.");
-  league.members.push(user.id); saveDb();
-  send(res, 200, { league: leagueOut(league) });
+  league.members.push(user.id); checkAchievements(user); saveDb();
+  send(res, 200, { league: leagueOut(league, user) });
 }, true);
-route("GET", "/api/leagues/:id", ({ res, user, params }) => {
-  const l = db.leagues.find(x => x.id === params.id && x.members.includes(user.id));
-  if (!l) throw new HttpError(404, "League not found.");
-  send(res, 200, { league: leagueOut(l), table: board(l.members).map(({ id, ...r }) => ({ ...r, you: id === user.id })), updated: Date.now() });
+route("GET", "/api/leagues/:id", ({ res, user, params, url }) => {
+  const l = getLeague(user, params.id), period = url.searchParams.get("period");
+  let table, key = null;
+  if (period === "week" || period === "month") {
+    const r = rankedPeriod(period, l.members); key = r.key;
+    table = r.rows.map(({ id, ...x }) => ({ ...x, you: id === user.id }));
+  } else table = board(l.members).map(({ id, ...x }) => ({ ...x, you: id === user.id }));
+  send(res, 200, { league: leagueOut(l, user), table, period: period === "week" || period === "month" ? period : "all", periodKey: key,
+    members: l.members.map(id => db.users[id]?.username).filter(Boolean), updated: Date.now() });
 }, true);
 route("POST", "/api/leagues/:id/leave", ({ res, user, params }) => {
   const i = db.leagues.findIndex(x => x.id === params.id && x.members.includes(user.id));
@@ -498,6 +825,43 @@ route("POST", "/api/leagues/:id/leave", ({ res, user, params }) => {
   l.members = l.members.filter(m => m !== user.id);
   if (!l.members.length) db.leagues.splice(i, 1); else if (l.ownerId === user.id) l.ownerId = l.members[0];
   saveDb(); send(res, 200, { ok: true });
+}, true);
+route("POST", "/api/leagues/:id/rename", ({ res, user, params, body }) => {
+  const l = getLeague(user, params.id); requireOwner(user, l);
+  const name = clean(body.name, 30);
+  if (name.length < 3) throw new HttpError(400, "League name must be at least 3 characters.");
+  l.name = name; saveDb(); send(res, 200, { league: leagueOut(l, user) });
+}, true);
+route("POST", "/api/leagues/:id/kick", ({ res, user, params, body }) => {
+  const l = getLeague(user, params.id); requireOwner(user, l);
+  const target = userByName(body.username);
+  if (!target || !l.members.includes(target.id)) throw new HttpError(404, "That player isn't in this league.");
+  if (target.id === user.id) throw new HttpError(400, "You can't remove yourself. Leave the league instead.");
+  l.members = l.members.filter(m => m !== target.id); notify(target, `You were removed from the league "${l.name}".`); saveDb();
+  send(res, 200, { ok: true });
+}, true);
+route("GET", "/api/leagues/:id/messages", ({ res, user, params }) => {
+  const l = getLeague(user, params.id);
+  send(res, 200, { messages: (l.messages || []).slice(-100).map(m => ({ id: m.id, username: db.users[m.userId]?.username || "former player", text: m.text, at: m.at, you: m.userId === user.id })) });
+}, true);
+route("POST", "/api/leagues/:id/messages", ({ res, user, params, body }) => {
+  const l = getLeague(user, params.id);
+  rateLimit(`chat:${user.id}`, 20, 60 * 1000);
+  const text = clean(body.text, 300);
+  if (!text) throw new HttpError(400, "Type a message first.");
+  (l.messages = l.messages || []).push({ id: crypto.randomUUID(), userId: user.id, text, at: Date.now() });
+  if (l.messages.length > 200) l.messages.splice(0, l.messages.length - 200);
+  saveDb(); send(res, 201, { ok: true });
+}, true);
+// Friends' picks stay hidden until their match has started, so nobody can copy a pick.
+route("GET", "/api/leagues/:id/picks", ({ res, user, params }) => {
+  const l = getLeague(user, params.id), now = Date.now();
+  const started = (eventId, startMs) => { const e = eventState.list.find(x => x.id === eventId); return (e && e.status !== "upcoming") || !!(startMs && startMs <= now); };
+  const out = db.picks.filter(p => l.members.includes(p.userId) && p.status !== "void" && (p.status !== "pending" || (p.legs ? p.legs.every(g => started(g.eventId, g.startMs)) : started(p.eventId, p.startMs))))
+    .sort((a, b) => b.createdAt - a.createdAt).slice(0, 60)
+    .map(p => ({ username: db.users[p.userId]?.username || "former player", match: p.match, label: p.label, stake: p.stake, odds: p.odds, status: p.status, payout: p.payout, at: p.createdAt, combo: !!p.legs,
+      legs: p.legs ? p.legs.map(g => ({ match: g.match, label: g.label, status: g.status })) : undefined }));
+  send(res, 200, { picks: out });
 }, true);
 
 async function handleApi(req, res, url) {
@@ -539,8 +903,8 @@ const ready = DATABASE_URL ? loadPg() : Promise.resolve(loadFile());
 if (require.main === module) {
   ready.then(() => {
     server.listen(PORT, () => console.log(`Vantasy is running on port ${PORT} (storage: ${storage.mode}${storage.persistent ? ", persistent" : ""})`));
-    settle(); setInterval(settle, CACHE_MS + 5000);
+    settle(); setInterval(settle, 30 * 1000);
   }).catch(err => { console.error("Could not start:", err.message); process.exit(1); });
   process.on("SIGTERM", async () => { await drainDb(); process.exit(0); });
 }
-module.exports = { server, ready, _test: { setEvents: list => { eventState = { list, feeds: {}, at: Date.now() + 1e12 }; }, settle, db: () => db, setLineup: (id, value) => lineupCache.set(id, { at: Date.now() + 1e12, value }) } };
+module.exports = { server, ready, _test: { setEvents: list => { eventState = { list, feeds: {}, at: Date.now() + 1e12 }; Object.keys(LOADERS).forEach(n => { feedAt[n] = Date.now() + 1e12; }); }, settle, db: () => db, setLineup: (id, value) => lineupCache.set(id, { at: Date.now() + 1e12, value }) } };

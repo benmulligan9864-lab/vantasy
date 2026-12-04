@@ -27,7 +27,7 @@ h2{font-size:17px;letter-spacing:1px;margin-bottom:18px}.section-head{display:fl
 .filters{display:flex;gap:9px;flex-wrap:wrap;margin-bottom:15px}.filter-btn.active{background:#10462d;border-color:var(--green);color:var(--green)}
 .page-heading{margin-bottom:25px}.page-heading h1{font-size:38px;margin:12px 0}
 .notice{background:#17232a;border:1px solid var(--border);border-radius:8px;padding:12px;color:#b8c4c9;font-size:12px;margin:15px 0}.notice.error{border-color:#8a4545;color:#ffaaaa}
-#pick-panel{position:fixed;right:20px;top:100px;width:320px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:22px}
+#pick-panel{position:fixed;right:20px;top:100px;width:320px;max-height:calc(100vh - 120px);overflow:auto;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:22px}
 .slip-header h2{margin:0}#slip-empty{color:var(--muted);font-size:13px;line-height:1.6;margin:20px 0}
 .slip-item{background:var(--panel2);padding:13px;border-radius:7px;margin:12px 0;font-size:12px}.slip-item strong{display:block;color:var(--green);margin-top:6px}.remove-btn{float:right;background:none;color:#ff7777;border:0;cursor:pointer}
 .full-btn{width:100%;margin-top:15px}.small-note{color:var(--muted);font-size:10px;line-height:1.5;margin-top:16px}#slip-message{color:var(--green);font-size:12px;margin-top:12px}
@@ -115,3 +115,40 @@ footer{border-top:1px solid var(--border);padding:30px;text-align:center;color:v
 
 /* header fit */
 header{gap:16px}nav{gap:2px}nav button{padding:10px 8px;font-size:13px}
+
+/* ---- v4: streaks, combos, boards, leagues, rewards, toasts ---- */
+#toasts{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:60;display:flex;flex-direction:column;gap:8px;align-items:center;width:min(92vw,460px);pointer-events:none}
+.toast{background:#17232a;border:1px solid var(--border);border-left:4px solid #829098;color:#f5f7f8;padding:12px 16px;border-radius:8px;font-size:13px;line-height:1.4;box-shadow:0 8px 24px #0009;animation:tin .25s ease-out}
+.toast.good{border-left-color:var(--green)}.toast.bad{border-left-color:#ff8a80}
+@keyframes tin{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.account{display:flex;align-items:center;gap:10px;flex-wrap:wrap}#account-box{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.user-link{text-decoration:none;color:#f5f7f8;font-weight:bold;padding:0}.user-link:hover{color:var(--green);text-decoration:underline}
+.streak-pill{background:#3a2a12;color:#ffc46b;border-radius:20px;padding:5px 10px;font-size:12px;font-weight:bold}
+.title-badge{background:#3a3112;color:#ffd400;border-radius:20px;padding:2px 8px;font-size:10px;font-weight:bold;vertical-align:middle}
+.champ-panel{margin-bottom:14px;display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center}.champ-panel h3{font-size:11px;letter-spacing:2px;color:var(--muted);width:100%}
+.champ{font-size:13px}.champ small{color:var(--green)}
+.combo-box{border:1px solid var(--green);border-radius:10px;padding:14px;margin-bottom:16px;background:#0f1d17}
+.combo-box[hidden]{display:none}
+.combo-box .slip-item{margin-bottom:8px}
+.slip-item .leg{font-size:12px;color:#cbd5d9;margin:3px 0}.slip-item .leg small,.prediction-row .leg small{color:var(--muted)}
+.prediction-row .leg{font-size:13px;color:#cbd5d9;margin:4px 0}
+.recovery-code{font-family:Consolas,Menlo,monospace;font-size:24px;letter-spacing:2px;text-align:center;background:#0c1318;border:1px dashed var(--green);border-radius:8px;padding:18px 10px;margin:18px 0;color:var(--green);user-select:all;word-break:break-all}
+.auth-error.ok{color:var(--green)}
+#auth-modal [hidden]{display:none}
+.plays{max-height:300px;overflow:auto;border:1px solid var(--border);border-radius:8px}
+.play{display:flex;gap:12px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:12px;line-height:1.4;color:#cbd5d9}
+.play:last-child{border-bottom:0}.play.score{background:#10281c;color:#fff}.pclk{min-width:62px;color:var(--muted);font-weight:bold}
+.goal-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;margin:14px 0 30px}
+.goal h3{font-size:14px;margin-bottom:10px}.goal.done{border-color:var(--green)}.goal.done h3{color:var(--green)}.goal p{margin-top:8px}
+.badge-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}.badge.earned{background:#10462d;border:1px solid var(--green);color:var(--green);border-radius:20px;padding:5px 12px;font-size:12px}
+.profile-stats{grid-template-columns:repeat(3,1fr);margin:16px 0}.profile-stats .stat-card{padding:12px}.profile-stats strong{font-size:20px}
+.fp{padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;line-height:1.5;color:#cbd5d9}.fp small{color:var(--muted)}.fp .link-btn{font-size:13px}
+.fp-list{max-height:340px;overflow:auto}
+.league-cols{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin-top:20px}.league-cols h3,.owner-tools h3,.acc-grid h3{font-size:12px;letter-spacing:2px;color:var(--green);margin-bottom:8px}
+.chat{height:280px;overflow:auto;background:#0c1318;border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:8px}
+.msg{margin-bottom:10px;font-size:13px;line-height:1.4}.msg small{color:var(--muted);font-size:10px}.msg.mine b{color:var(--green)}
+.chat-form{display:flex;gap:8px}.chat-form input{margin-bottom:0;flex:1}
+.owner-tools{margin-top:18px;padding:14px;border:1px solid var(--border);border-radius:8px}
+.board-row .remove-btn{margin-left:10px}
+.acc-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:20px;margin:14px 0}
+@media(max-width:900px){.league-cols{grid-template-columns:1fr}.profile-stats{grid-template-columns:repeat(2,1fr)}}

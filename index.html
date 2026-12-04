@@ -19,6 +19,7 @@
     <button class="nav-btn" data-page="market">Team Market</button>
     <button class="nav-btn" data-page="predictions">My Picks</button>
     <button class="nav-btn" data-page="leaderboard">Leaderboard</button>
+    <button class="nav-btn" data-page="rewards">Rewards</button>
     <button class="nav-btn" data-page="leagues">Friends leagues</button>
     <button class="nav-btn" data-page="settings">Data settings</button>
   </nav>
@@ -33,7 +34,7 @@
     <div class="hero">
       <span class="tag">YOUR SPORTS PREDICTION HUB</span>
       <h1>FOLLOW THE GAME.<br><span>CALL THE RESULT.</span></h1>
-      <p>Live fixtures, team stats, lineups and chance estimates for AFL, NFL, College Football, NHL and Boxing. Make an account, get 1,000 free credits and climb the leaderboard.</p>
+      <p>Live fixtures, team stats, lineups, play-by-play and chance estimates for AFL, NFL, NBA, NHL, Premier League, A-League, NRL, College Football and Boxing. Make an account, get 1,000 free credits plus a daily bonus that grows with your streak, build combos, and climb the weekly leaderboard.</p>
       <button class="primary-btn" data-go="sports">EXPLORE MATCHES →</button>
       <button class="secondary-btn" id="hero-signup" hidden>CREATE FREE ACCOUNT</button>
     </div>
@@ -53,6 +54,10 @@
       <button class="filter-btn" data-filter="AFL">AFL</button>
       <button class="filter-btn" data-filter="NFL">NFL</button>
       <button class="filter-btn" data-filter="NHL">NHL</button>
+      <button class="filter-btn" data-filter="NBA">NBA</button>
+      <button class="filter-btn" data-filter="Premier League">Premier League</button>
+      <button class="filter-btn" data-filter="A-League">A-League</button>
+      <button class="filter-btn" data-filter="NRL">NRL</button>
       <button class="filter-btn" data-filter="Boxing">Boxing</button>
       <button class="filter-btn" data-filter="College Football">College Football</button>
       <button class="filter-btn" data-filter="Live">Live now</button>
@@ -82,8 +87,20 @@
   </section>
 
   <section id="leaderboard" class="page">
-    <div class="page-heading"><span class="tag">ALL PLAYERS</span><h1>LEADERBOARD</h1><p>Ranked by total credits, including credits currently staked on open picks. Updates automatically.</p></div>
+    <div class="page-heading"><span class="tag">ALL PLAYERS</span><h1>LEADERBOARD</h1><p>Weekly and monthly boards rank net profit from settled picks, and the leader at the end of each period becomes its champion. The all-time board ranks total credits, including credits staked on open picks.</p></div>
+    <div class="filters" id="board-tabs">
+      <button class="filter-btn active" data-period="week">This week</button>
+      <button class="filter-btn" data-period="month">This month</button>
+      <button class="filter-btn" data-period="all">All time</button>
+    </div>
+    <div id="champions" class="champions"></div>
     <div class="panel"><div id="board-rows"></div><p id="board-meta" class="muted small"></p></div>
+  </section>
+
+  <section id="rewards" class="page">
+    <div class="page-heading"><span class="tag">DAILY STREAK & GOALS</span><h1>REWARDS</h1><p>Log in every day to grow your streak, finish weekly challenges and unlock badges. All rewards are virtual credits.</p></div>
+    <div id="rewards-guest" class="empty-state" hidden>Log in to see your streak, challenges and badges.</div>
+    <div id="rewards-main"></div>
   </section>
 
   <section id="leagues" class="page">
@@ -103,18 +120,18 @@
   <section id="settings" class="page">
     <div class="page-heading"><span class="tag">CONNECTIONS</span><h1>DATA SETTINGS</h1><p>Status of the public sports data sources the server connects to.</p></div>
     <div class="panel settings-panel">
-      <h2>AFL</h2><p>Squiggle public fixture and score feed. No API key needed.</p><div id="afl-connection" class="connection warn">AFL feed: waiting</div><hr>
-      <h2>NFL</h2><p>ESPN public scoreboard for fixtures, status, scores and team logos.</p><div id="nfl-connection" class="connection warn">NFL feed: waiting</div><hr>
-      <h2>NHL</h2><p>ESPN public scoreboard for fixtures, live status, scores and team logos.</p><div id="nhl-connection" class="connection warn">NHL feed: waiting</div><hr>
-      <h2>Boxing</h2><p>Scheduled world-title bouts from Open Boxing. Boxing shows estimates only; picks are not open because the feed has no reliable results.</p><div id="boxing-connection" class="connection warn">Boxing feed: waiting</div><hr>
+      <div id="feeds-list"></div>
       <h2>College football</h2>
-      <p>College Football Data needs an API key. The key now lives on the server, so it is never sent to players' browsers. Set the <code>CFBD_API_KEY</code> environment variable and restart the server.</p>
-      <div id="cfb-connection" class="connection warn">College football feed: waiting</div><hr>
+      <p>College Football Data needs an API key. The key lives on the server, so it is never sent to players' browsers. Set the <code>CFBD_API_KEY</code> environment variable and restart the server.</p>
+      <div id="cfb-connection" class="connection warn">College football feed: waiting</div>
+      <hr>
       <h2>Storage</h2>
       <p>Where accounts, picks and leagues are saved.</p>
       <div id="storage-status" class="connection warn">Checking storage…</div><hr>
+      <h2>Your account</h2>
+      <div id="account-panel"><p class="muted">Log in to manage your password, email and recovery code.</p></div><hr>
       <h2>Refresh</h2>
-      <p>Fixtures and results refresh automatically every minute.</p>
+      <p>Fixtures refresh every minute, or every 20 seconds while a match is live.</p>
       <button id="refresh-now" class="secondary-btn">REFRESH DATA NOW</button>
       <p class="muted small">Estimates use completed-game scoring data and are not guarantees. Run the project through the Node server; opening index.html directly will not work.</p>
     </div>
@@ -123,6 +140,15 @@
 
 <aside id="pick-panel">
   <div class="slip-header"><h2>OPEN PICKS</h2><span class="tag">SAVED</span></div>
+  <div id="combo-box" class="combo-box" hidden>
+    <div class="slip-header"><h2>COMBO SLIP</h2><span class="tag" id="combo-odds">–</span></div>
+    <div id="combo-legs"></div>
+    <label for="combo-stake">Combo stake</label>
+    <input id="combo-stake" type="number" min="1" max="250" step="1" value="10" inputmode="numeric">
+    <div class="payout-preview" id="combo-preview"></div>
+    <div class="button-row"><button class="primary-btn" id="combo-place">PLACE COMBO</button><button class="secondary-btn" id="combo-clear">CLEAR</button></div>
+    <p class="muted small">All picks must win. Odds multiply (capped at 200×). If a match is voided its pick is dropped from the combo.</p>
+  </div>
   <p id="slip-empty">Open a match and add a pick. Picks are saved to your account straight away.</p>
   <div id="slip-items"></div>
   <p id="slip-message" role="status"></p>
@@ -138,15 +164,35 @@
     <button class="modal-close" id="close-auth" aria-label="Close">×</button>
     <h2 id="auth-title">LOG IN</h2>
     <p id="auth-sub" class="muted"></p>
-    <label for="auth-user">Username</label>
-    <input id="auth-user" autocomplete="username" maxlength="20">
-    <label for="auth-pass">Password</label>
-    <input id="auth-pass" type="password" autocomplete="current-password" maxlength="200">
+    <div id="row-user"><label for="auth-user" id="auth-user-label">Username</label>
+    <input id="auth-user" autocomplete="username" maxlength="120"></div>
+    <div id="row-email" hidden><label for="auth-email">Email (optional, lets you reset your password)</label>
+    <input id="auth-email" type="email" autocomplete="email" maxlength="120"></div>
+    <div id="row-code" hidden><label for="auth-code">Recovery code</label>
+    <input id="auth-code" autocomplete="off" maxlength="30" placeholder="XXXX-XXXX-XXXX-XXXX"></div>
+    <div id="row-pass"><label for="auth-pass" id="auth-pass-label">Password</label>
+    <input id="auth-pass" type="password" autocomplete="current-password" maxlength="200"></div>
     <p id="auth-error" class="auth-error" role="alert"></p>
     <button class="primary-btn full-btn" id="auth-submit">LOG IN</button>
     <button class="link-btn" id="auth-switch"></button>
+    <button class="link-btn" id="auth-forgot">Forgot your password?</button>
   </div>
 </div>
+
+<div id="code-modal" class="modal" aria-hidden="true">
+  <div class="modal-card auth-card">
+    <h2>SAVE YOUR RECOVERY CODE</h2>
+    <p class="muted">If you ever forget your password, this one-time code lets you back in. Write it down or store it somewhere safe. It is shown only once and stops working after you use it.</p>
+    <div class="recovery-code" id="recovery-code"></div>
+    <div class="button-row"><button class="secondary-btn" id="code-copy">COPY</button><button class="primary-btn" id="code-done">I'VE SAVED IT</button></div>
+  </div>
+</div>
+
+<div id="profile-modal" class="modal" aria-hidden="true">
+  <div class="modal-card auth-card"><button class="modal-close" id="close-profile" aria-label="Close">×</button><div id="profile-body"></div></div>
+</div>
+
+<div id="toasts" aria-live="polite"></div>
 
 <footer>VANTASY · FREE SPORTS PREDICTION GAME · VIRTUAL CREDITS ONLY</footer>
 <script src="model.js"></script>
