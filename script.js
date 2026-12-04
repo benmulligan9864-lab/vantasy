@@ -6,7 +6,7 @@ const REFRESH_MS = 60000, BOARD_MS = 20000;
 
 let events = [], feeds = {}, limits = { min: 1, max: 250 };
 let me = null, myPicks = [], myLeagues = [], activeLeagueId = null;
-let currentFilter = "All", activeEvent = null, authMode = "login";
+let currentFilter = "All", activeEvent = null, authMode = "login", lastLineup = null, marketLeague = null;
 
 const $ = id => document.getElementById(id);
 const safe = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -89,7 +89,9 @@ async function loadAccountData() {
 }
 async function refreshMe() {
   try {
+    const was = me;
     me = (await api("/api/me")).user;
+    if (was && !me) $("slip-message").textContent = "You were signed out because the server no longer has your session. Please log in again.";
     await loadAccountData();
   } catch { /* keep current state */ }
 }
@@ -119,6 +121,22 @@ async function refreshData() {
   if (me) await refreshMe();
   renderFeeds(); renderAll();
   if (activeEvent) activeEvent = events.find(x => x.id === activeEvent.id) || activeEvent;
+  if (activeEvent && $("match-modal").classList.contains("open")) drawField(activeEvent); // keeps live down & distance current
+}
+function drawField(e) {
+  const box = $("field-box");
+  if (!box) return;
+  const html = window.VantasyField ? window.VantasyField.render(e, lastLineup) : null;
+  box.innerHTML = `<h3>FIELD VIEW</h3>${html || "<p>No field view for this sport.</p>"}`;
+}
+async function loadStorage() {
+  const el = $("storage-status");
+  try {
+    const h = await api("/api/health");
+    el.className = `connection ${h.persistent ? "good" : "warn"}`;
+    el.textContent = h.persistent ? `Storage: ${h.storage === "postgres" ? "Postgres database" : "persistent disk"}. Accounts and picks are kept between restarts.`
+      : (h.warning || "Storage: local file. Fine on your own computer, but a host that wipes its files on restart needs a database or a disk.");
+  } catch (e) { el.textContent = `Could not check storage: ${e.message}`; }
 }
 
 function cardHTML(e) {
@@ -172,6 +190,7 @@ function detailHTML(e) {
     ${e.league === "AFL" && e.scoreDetail && e.status !== "upcoming" ? `<p class="muted" style="text-align:center;margin-top:8px">Goals.behinds: ${safe(e.scoreDetail)}</p>` : ""}
     ${e.league === "Boxing" && e.titles ? `<p class="muted" style="text-align:center;margin-top:8px">${safe(e.titles)}</p>` : ""}
     ${e.league === "Boxing" && e.boutResult ? `<p class="muted" style="text-align:center;margin-top:8px">Result: ${safe(e.boutResult)}</p>` : ""}
+    ${e.league !== "Boxing" ? `<div class="detail-box" id="field-box" style="margin-top:20px"><h3>FIELD VIEW</h3><p>Loading…</p></div>` : ""}
     ${est ? `<h2 class="section-title">${safe(est.title)}</h2><p class="muted">${safe(est.description)}</p>
       <div class="estimate-grid">${est.items.map(([label, pct, odds]) => `<div class="estimate-card"><span>${safe(label)}</span><strong>${pct}%</strong>${e.canPick ? `<em>Pays ${odds}× your stake</em>` : ""}<div class="estimate-track"><i style="width:${pct}%"></i></div></div>`).join("")}</div>`
       : `<p class="muted" style="margin-top:20px">Chance estimates need fighter records, which this bout does not list.</p>`}
@@ -255,6 +274,7 @@ function openMatch(id) {
   activeEvent = e;
   $("match-detail").innerHTML = detailHTML(e);
   openModal("match-modal");
+  lastLineup = null; drawField(e);
   if ($("prediction-type")) renderPredictionFields();
   if (e.league !== "Boxing") loadLineup(e);
 }
@@ -264,6 +284,7 @@ async function loadLineup(e) {
   try { d = await api(`/api/lineup?eventId=${encodeURIComponent(e.id)}`); }
   catch { d = { available: false, starters: { home: [], away: [] }, roster: { home: [], away: [] }, leaders: [], teamStats: [], note: "Lineup data could not be loaded right now." }; }
   if (!activeEvent || activeEvent.id !== e.id || !$("lineup-box")) return;
+  lastLineup = d; drawField(e);
   const col = (side, name) => `<div><h4>${safe(name)}</h4>${d.starters[side].map(playerHTML).join("")}
     ${d.roster[side].length ? `<div class="sub-head">${d.confirmed ? "SUBSTITUTES & BENCH" : "TEAM ROSTER"}</div>${d.roster[side].slice(0, 70).map(playerHTML).join("")}` : ""}</div>`;
   $("lineup-box").innerHTML = `<h3>STARTING LINEUP & ROSTER</h3><p class="muted" style="margin-bottom:10px">${safe(d.note || "")}</p>${d.available ? `<div class="lineup-cols">${col("home", e.home)}${col("away", e.away)}</div>` : ""}`;
@@ -328,14 +349,47 @@ async function leagueAction(path, body, okMsg) {
   catch (e) { $("league-message").textContent = e.message; }
 }
 
+/* ---------- team market ---------- */
+const MARKET_LEAGUES = ["NFL", "AFL", "NHL", "College Football"];
+function sparkline(hist) {
+  if (!hist || hist.length < 2) return `<svg class="spark" viewBox="0 0 130 36"></svg>`;
+  const min = Math.min(...hist), max = Math.max(...hist), span = Math.max(8, max - min);
+  const pts = hist.map((v, i) => `${(i * 130 / (hist.length - 1)).toFixed(1)},${(33 - ((v - min) / span) * 30).toFixed(1)}`).join(" ");
+  return `<svg class="spark" viewBox="0 0 130 36" role="img" aria-label="Rating history"><polyline points="${pts}" fill="none" stroke="${hist[hist.length - 1] >= hist[0] ? "#00e676" : "#ff8a80"}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+}
+function teamCard(r, logos) {
+  const arrow = r.change > 0 ? `<span class="up">▲ ${r.change}</span>` : r.change < 0 ? `<span class="down">▼ ${Math.abs(r.change)}</span>` : `<span class="flat">– 0</span>`;
+  const next = r.next ? `<div class="team-next"><span>Next: ${r.next.home ? "vs" : "at"} ${safe(r.next.opponent)} · ${displayDate(r.next.date)}</span><button class="secondary-btn" data-open="${safe(r.next.id)}">MATCH</button></div>` : "";
+  if (!r.n) return `<div class="team-card"><div class="team-head">${logo(logos[r.name], r.name)}<div class="nm">${safe(r.name)}<small>No completed games loaded yet</small></div></div>${next}</div>`;
+  return `<div class="team-card"><div class="team-head">${logo(logos[r.name], r.name)}<div class="nm">${safe(r.name)}<small>${r.n} games · last 5: ${safe(r.form)}</small></div>
+    <div class="price"><strong>${r.rating}</strong>${arrow}</div></div>
+    <div class="team-mid">${sparkline(r.history)}<span class="muted small">${r.scored.toFixed(1)} for · ${r.allowed.toFixed(1)} against</span></div>
+    ${r.lowData ? `<p class="low-data">Needs at least 3 completed games before signals are shown.</p>` : `<div class="chips">${r.signals.map(s => `<span class="chip ${s.call.toLowerCase()}" title="${safe(s.note)}">${s.label} · ${s.call}</span>`).join("")}</div>`}${next}</div>`;
+}
+function renderMarket() {
+  if (!marketLeague) marketLeague = MARKET_LEAGUES.find(l => events.some(e => e.league === l && e.status === "finished")) || "NFL";
+  $("market-tabs").innerHTML = MARKET_LEAGUES.map(l => `<button class="filter-btn${l === marketLeague ? " active" : ""}" data-mleague="${l}">${l}</button>`).join("");
+  const logos = {};
+  events.forEach(e => { if (e.league !== marketLeague) return; if (e.homeLogo) logos[e.home] = e.homeLogo; if (e.awayLogo) logos[e.away] = e.awayLogo; });
+  const q = $("market-search").value.trim().toLowerCase(), sort = $("market-sort").value;
+  const val = { rating: r => r.rating, rising: r => r.change, falling: r => -r.change, attack: r => r.scored, defence: r => -r.allowed };
+  const rows = M.teamMarket(events, marketLeague).filter(r => !q || r.name.toLowerCase().includes(q))
+    .sort((a, b) => (a.rating == null) - (b.rating == null) || (a.rating == null ? a.name.localeCompare(b.name) : (val[sort](b) - val[sort](a) || b.rating - a.rating)));
+  $("market-grid").innerHTML = rows.length ? rows.slice(0, 80).map(r => teamCard(r, logos)).join("") + (rows.length > 80 ? `<div class="empty-state">Showing the top 80 teams. Use search to find others.</div>` : "")
+    : `<div class="empty-state">No teams to show for ${safe(marketLeague)} yet. Ratings appear once fixtures and completed games are loaded.</div>`;
+}
+function renderMarketIfVisible() { if ($("market").classList.contains("active")) renderMarket(); }
+
 /* ---------- navigation and wiring ---------- */
-function renderAll() { renderAccount(); renderEvents(); renderSlip(); renderPredictions(); renderLeaguesIfVisible(); }
+function renderAll() { renderAccount(); renderEvents(); renderSlip(); renderPredictions(); renderLeaguesIfVisible(); renderMarketIfVisible(); }
 function renderLeaguesIfVisible() { if ($("leagues").classList.contains("active")) loadLeagues(); }
 function showPage(name) {
   document.querySelectorAll(".page").forEach(p => p.classList.toggle("active", p.id === name));
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.page === name));
   if (name === "leaderboard") loadBoard();
   if (name === "leagues") loadLeagues();
+  if (name === "market") renderMarket();
+  if (name === "settings") loadStorage();
   if (name === "predictions") refreshMe().then(() => { renderAccount(); renderPredictions(); renderSlip(); });
 }
 document.addEventListener("click", async ev => {
@@ -347,6 +401,7 @@ document.addEventListener("click", async ev => {
   if ((el = q("[data-page]"))) return showPage(el.dataset.page);
   if ((el = q("[data-go]"))) return showPage(el.dataset.go);
   if ((el = q("[data-filter]"))) { currentFilter = el.dataset.filter; document.querySelectorAll(".filter-btn").forEach(b => b.classList.toggle("active", b === el)); return renderEvents(); }
+  if ((el = q("[data-mleague]"))) { marketLeague = el.dataset.mleague; return renderMarket(); }
   if ((el = q("[data-open]"))) return openMatch(el.dataset.open);
   if ((el = q("[data-cancel]"))) return cancelPick(el.dataset.cancel);
   if ((el = q("[data-league]"))) return loadLeagueTable(el.dataset.league);
@@ -354,8 +409,8 @@ document.addEventListener("click", async ev => {
   if (t.id === "add-prediction") return placePick();
   if ((el = q("[data-event]")) && !q("button")) return openMatch(el.dataset.event);
 });
-document.addEventListener("change", ev => { if (ev.target.id === "prediction-type") renderPredictionFields(); else if (ev.target.closest("#prediction-fields,#pick-stake")) updatePreview(); });
-document.addEventListener("input", ev => { if (ev.target.closest("#prediction-fields") || ev.target.id === "pick-stake") updatePreview(); });
+document.addEventListener("change", ev => { if (ev.target.id === "market-sort") renderMarket(); else if (ev.target.id === "prediction-type") renderPredictionFields(); else if (ev.target.closest("#prediction-fields,#pick-stake")) updatePreview(); });
+document.addEventListener("input", ev => { if (ev.target.id === "market-search") return renderMarket(); if (ev.target.closest("#prediction-fields") || ev.target.id === "pick-stake") updatePreview(); });
 document.addEventListener("keydown", ev => { if (ev.key === "Escape") ["match-modal", "auth-modal"].forEach(closeModal); if (ev.key === "Enter" && ev.target.closest("#auth-modal")) submitAuth(); });
 $("close-modal").addEventListener("click", () => closeModal("match-modal"));
 $("close-auth").addEventListener("click", () => closeModal("auth-modal"));
@@ -371,6 +426,7 @@ $("league-join").addEventListener("click", async () => { const d = await leagueA
   await refreshMe();
   renderAll();
   await refreshData();
+  loadStorage();
   setInterval(refreshData, REFRESH_MS);
   setInterval(() => {
     if ($("leaderboard").classList.contains("active")) loadBoard();

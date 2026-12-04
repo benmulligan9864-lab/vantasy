@@ -20,17 +20,52 @@ const ESPN_PATH = { NFL: "football/nfl", NHL: "hockey/nhl", "College Football": 
 
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-// ---------- database (small JSON file, written atomically) ----------
+// ---------- database ----------
+// The whole game state is kept in memory and saved after every change.
+// Storage is either a JSON file (DATA_DIR) or Postgres (DATABASE_URL). Use Postgres or a Render disk
+// in production, because a plain Render web service wipes its files whenever it restarts.
 let db = { users: {}, names: {}, sessions: {}, picks: [], leagues: [] };
-function loadDb() {
+const DATABASE_URL = process.env.DATABASE_URL || "";
+const storage = { mode: DATABASE_URL ? "postgres" : "file", persistent: !!DATABASE_URL, warning: "" };
+let pool = null, dirty = false, writing = false;
+
+function loadFile() {
   try { db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, "utf8"))); }
   catch (e) { if (e.code !== "ENOENT") throw e; }
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); storage.persistent = fs.statSync(DATA_DIR).dev !== fs.statSync(ROOT).dev; }
+  catch { storage.persistent = false; }
+  if (process.env.RENDER && !storage.persistent) {
+    storage.warning = "Accounts and picks are stored on a temporary disk and will be erased whenever Render restarts or redeploys this service. Set the DATABASE_URL environment variable (Postgres) or attach a Render disk and set DATA_DIR to its mount path.";
+    console.warn("WARNING: " + storage.warning);
+  }
+}
+async function loadPg() {
+  const { Pool } = require("pg");
+  pool = new Pool({ connectionString: DATABASE_URL, ssl: process.env.PGSSL === "0" ? false : { rejectUnauthorized: false }, max: 3 });
+  pool.on("error", e => console.error("Database connection error:", e.message));
+  await pool.query("CREATE TABLE IF NOT EXISTS vantasy_state (id INT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())");
+  const r = await pool.query("SELECT data FROM vantasy_state WHERE id = 1");
+  if (r.rows[0]) db = Object.assign(db, r.rows[0].data);
+  console.log(`Loaded ${Object.keys(db.users).length} accounts from Postgres.`);
+}
+async function flushPg() {
+  if (writing) return;
+  writing = true;
+  try {
+    while (dirty) {
+      dirty = false;
+      await pool.query("INSERT INTO vantasy_state (id, data) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()", [JSON.stringify(db)]);
+    }
+  } catch (e) { dirty = true; console.error("Database save failed, will retry:", e.message); setTimeout(flushPg, 5000).unref(); }
+  finally { writing = false; }
 }
 function saveDb() {
+  if (pool) { dirty = true; flushPg(); return; }
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(DB_FILE + ".tmp", JSON.stringify(db));
   fs.renameSync(DB_FILE + ".tmp", DB_FILE);
 }
+async function drainDb() { for (let i = 0; i < 100 && (dirty || writing); i++) await new Promise(r => setTimeout(r, 50)); }
 const round2 = n => Math.round(n * 100) / 100;
 
 // ---------- http helpers ----------
@@ -117,6 +152,18 @@ function normaliseStatus(raw, complete) {
   if (s.includes("progress") || s.includes("quarter") || s.includes("half") || s.includes("live") || (Number(complete) > 0 && Number(complete) < 100)) return "live";
   return "upcoming";
 }
+function nflSituation(comp, e) {
+  const s = comp.situation;
+  if (!s || !(Number(s.down) >= 1)) return null;
+  const text = String(s.possessionText || s.downDistanceText || "");
+  const m = text.match(/\b([A-Z]{2,4})\s+(\d{1,2})\b/);
+  let x = null;
+  if (m) x = m[1] === e.homeAbbr ? Number(m[2]) : m[1] === e.awayAbbr ? 100 - Number(m[2]) : null;
+  const dir = String(s.possession) === String(e.homeId) ? 1 : -1;
+  const dist = Number(s.distance) || 0;
+  return { down: Number(s.down), distance: dist, text: s.downDistanceText || s.shortDownDistanceText || "", possessionId: s.possession ?? null, x, dir,
+    fdX: x == null ? null : Math.max(0, Math.min(100, x + dir * dist)), isRedZone: !!s.isRedZone, homeTimeouts: s.homeTimeouts ?? null, awayTimeouts: s.awayTimeouts ?? null };
+}
 function espnEvent(league, ev) {
   const comp = ev.competitions?.[0] || {}, cs = comp.competitors || [];
   const h = cs.find(t => t.homeAway === "home") || cs[0] || {}, a = cs.find(t => t.homeAway === "away") || cs[1] || {};
@@ -124,7 +171,7 @@ function espnEvent(league, ev) {
   const status = st.state === "post" ? "finished" : st.state === "in" ? "live" : st.state === "pre" ? "upcoming"
     : normaliseStatus(`${st.name || ""} ${st.description || ""}`, st.completed ? 100 : 0);
   const key = league === "NFL" ? "nfl" : "nhl";
-  return {
+  const out = {
     id: `${key}-${ev.id}`, sourceId: ev.id, league, sport: league,
     home: h.team?.displayName || h.team?.name || "Home team", away: a.team?.displayName || a.team?.name || "Away team",
     homeAbbr: h.team?.abbreviation || "", awayAbbr: a.team?.abbreviation || "", homeId: h.team?.id || null, awayId: a.team?.id || null,
@@ -134,6 +181,8 @@ function espnEvent(league, ev) {
     status, statusText: st.detail || st.description || status,
     homeScore: status === "upcoming" ? null : num(h.score), awayScore: status === "upcoming" ? null : num(a.score), source: "ESPN"
   };
+  if (league === "NFL" && status === "live") out.situation = nflSituation(comp, out);
+  return out;
 }
 async function loadNfl() {
   const year = new Date().getFullYear();
@@ -363,7 +412,7 @@ route("POST", "/api/logout", ({ req, res }) => {
   send(res, 200, { ok: true }, undefined, { "Set-Cookie": "vsid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" });
 });
 route("GET", "/api/me", ({ res, user }) => send(res, 200, { user: user ? publicUser(user) : null }));
-route("GET", "/api/health", ({ res }) => send(res, 200, { ok: true }));
+route("GET", "/api/health", ({ res }) => send(res, 200, { ok: true, storage: storage.mode, persistent: storage.persistent, warning: storage.warning }));
 
 route("GET", "/api/events", async ({ res }) => {
   const s = await getEvents();
@@ -471,8 +520,8 @@ async function handleApi(req, res, url) {
 }
 
 // Only these files are public. The data folder, server.js and package.json are never served.
-const STATIC = { "/": "index.html", "/index.html": "index.html", "/style.css": "style.css", "/script.js": "script.js", "/model.js": "model.js" };
-const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
+const STATIC = { "/": "index.html", "/index.html": "index.html", "/style.css": "style.css", "/script.js": "script.js", "/model.js": "model.js", "/field.js": "field.js", "/logo.svg": "logo.svg", "/logo.png": "logo.png" };
+const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png" };
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
   if (url.pathname.startsWith("/api/")) return handleApi(req, res, url);
@@ -480,14 +529,18 @@ const server = http.createServer((req, res) => {
   if (!file || req.method !== "GET") return send(res, 404, "File not found", "text/plain; charset=utf-8");
   fs.readFile(path.join(ROOT, file), (err, data) => {
     if (err) return send(res, 404, "File not found", "text/plain; charset=utf-8");
-    res.writeHead(200, { "Content-Type": TYPES[path.extname(file)], "Cache-Control": "no-cache", ...SECURITY });
+    const img = /\.(svg|png)$/.test(file);
+    res.writeHead(200, { "Content-Type": TYPES[path.extname(file)], "Cache-Control": img ? "public, max-age=86400" : "no-cache", ...SECURITY });
     res.end(data);
   });
 });
 
-loadDb();
+const ready = DATABASE_URL ? loadPg() : Promise.resolve(loadFile());
 if (require.main === module) {
-  server.listen(PORT, () => console.log(`Vantasy is running on port ${PORT}`));
-  settle(); setInterval(settle, CACHE_MS + 5000);
+  ready.then(() => {
+    server.listen(PORT, () => console.log(`Vantasy is running on port ${PORT} (storage: ${storage.mode}${storage.persistent ? ", persistent" : ""})`));
+    settle(); setInterval(settle, CACHE_MS + 5000);
+  }).catch(err => { console.error("Could not start:", err.message); process.exit(1); });
+  process.on("SIGTERM", async () => { await drainDb(); process.exit(0); });
 }
-module.exports = { server, _test: { setEvents: list => { eventState = { list, feeds: {}, at: Date.now() + 1e12 }; }, settle, db: () => db } };
+module.exports = { server, ready, _test: { setEvents: list => { eventState = { list, feeds: {}, at: Date.now() + 1e12 }; }, settle, db: () => db, setLineup: (id, value) => lineupCache.set(id, { at: Date.now() + 1e12, value }) } };

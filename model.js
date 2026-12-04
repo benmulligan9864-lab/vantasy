@@ -145,5 +145,56 @@
     return false;
   }
 
-  return { CFG, FIXED, estimate, quote, grade, oddsFromPct, teamStats };
+
+  // ---- Team market: a stock-style view of how each team is trading, built from completed games ----
+  // Rating = estimated chance to beat an average team (0-100). Signals compare each team with the league average.
+  // These are summaries of past results, not guarantees. Payout multipliers already come from the same model.
+  function teamMarket(events, league) {
+    const cfg = CFG[league];
+    if (!cfg) return [];
+    const byDate = (a, b) => new Date(a.date || 0) - new Date(b.date || 0);
+    const all = events.filter(x => x.league === league);
+    const finals = all.filter(isFinal).sort(byDate);
+    const leagueAvg = finals.length ? finals.reduce((t, g) => t + g.homeScore + g.awayScore, 0) / (2 * finals.length) : cfg.base;
+    const power = s => (s.scored - s.allowed) / cfg.winScale + (s.winPct - 0.5) * 1.2;
+    const rate = p => Math.round(100 / (1 + Math.exp(-p)));
+    const names = new Set();
+    all.forEach(x => { names.add(x.home); names.add(x.away); });
+    const upcoming = all.filter(x => x.status === "upcoming").sort(byDate);
+    const call = (v, buyAt, sellAt, higherIsBetter = true) => {
+      const good = higherIsBetter ? v >= buyAt : v <= buyAt, bad = higherIsBetter ? v <= sellAt : v >= sellAt;
+      return good ? "BUY" : bad ? "SELL" : "HOLD";
+    };
+    return [...names].map(name => {
+      const games = finals.filter(g => g.home === name || g.away === name);
+      const n = games.length;
+      const nx = upcoming.find(g => g.home === name || g.away === name);
+      const next = nx ? { id: nx.id, opponent: nx.home === name ? nx.away : nx.home, home: nx.home === name, date: nx.date } : null;
+      if (!n) return { name, league, n: 0, rating: null, history: [], next, lowData: true, signals: [] };
+      let sc = 0, al = 0, w = 0;
+      const hist = [], res = [];
+      games.forEach((g, i) => {
+        const home = g.home === name, own = home ? g.homeScore : g.awayScore, opp = home ? g.awayScore : g.homeScore;
+        sc += own; al += opp; if (own > opp) w++;
+        res.push({ own, opp, win: own > opp });
+        const k = i + 1;
+        hist.push(rate(power({ scored: sc / k, allowed: al / k, winPct: w / k })));
+      });
+      const last = res.slice(-5), lw = last.filter(r => r.win).length / last.length;
+      const recent = rate(power({ scored: last.reduce((t, r) => t + r.own, 0) / last.length, allowed: last.reduce((t, r) => t + r.opp, 0) / last.length, winPct: lw }));
+      const rating = hist[n - 1], back = Math.min(3, n - 1), change = rating - hist[n - 1 - back];
+      const scored = sc / n, allowed = al / n, winPct = w / n;
+      const form = res.slice(-5).map(r => r.win ? "W" : (r.own === r.opp ? "D" : "L")).join("");
+      const lowData = n < 3;
+      const signals = lowData ? [] : [
+        { key: "win", label: "To win", call: call(rating * 0.6 + recent * 0.4, 62, 38), note: `${w}-${n - w} record · rates ${rating}/100 vs an average team` },
+        { key: "score", label: "Scoring", call: call(scored / leagueAvg, 1.08, 0.92), note: `${scored.toFixed(1)} per game (league average ${leagueAvg.toFixed(1)})` },
+        { key: "defence", label: "Defence", call: call(allowed / leagueAvg, 0.92, 1.08, false), note: `${allowed.toFixed(1)} conceded per game (league average ${leagueAvg.toFixed(1)})` },
+        { key: "form", label: "Form", call: call(lw - winPct, 0.2, -0.2), note: `Last ${last.length}: ${form} (${Math.round(lw * 100)}% wins vs ${Math.round(winPct * 100)}% all season)` }
+      ];
+      return { name, league, n, rating, change, recent, scored, allowed, winPct, form, history: hist.slice(-12), next, lowData, signals };
+    });
+  }
+
+  return { CFG, FIXED, estimate, quote, grade, oddsFromPct, teamStats, teamMarket };
 });

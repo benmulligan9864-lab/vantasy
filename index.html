@@ -4,14 +4,19 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>VANTASY</title>
+  <meta name="theme-color" content="#10171c">
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="icon" type="image/png" sizes="256x256" href="logo.png">
+  <link rel="apple-touch-icon" href="logo.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
-  <div class="logo">VAN<span>TASY</span></div>
+  <a class="brand" href="/" aria-label="Vantasy home"><img class="brand-mark" src="logo.svg" alt="" width="40" height="40"><div class="logo">VAN<span>TASY</span></div></a>
   <nav>
     <button class="nav-btn active" data-page="home">Home</button>
     <button class="nav-btn" data-page="sports">Matches</button>
+    <button class="nav-btn" data-page="market">Team Market</button>
     <button class="nav-btn" data-page="predictions">My Picks</button>
     <button class="nav-btn" data-page="leaderboard">Leaderboard</button>
     <button class="nav-btn" data-page="leagues">Friends leagues</button>
@@ -58,6 +63,19 @@
     <div id="sports-events" class="event-grid"></div>
   </section>
 
+  <section id="market" class="page">
+    <div class="page-heading"><span class="tag">TEAM STOCK BOARD</span><h1>TEAM MARKET</h1>
+      <p>Teams are rated like stocks from their completed games. The rating is the estimated chance of beating an average team, the arrow is how it moved over the last 3 games, and each signal says whether recent results favour that kind of pick.</p></div>
+    <div class="filters" id="market-tabs"></div>
+    <div class="market-tools">
+      <input id="market-search" type="search" placeholder="Search teams" aria-label="Search teams">
+      <select id="market-sort" aria-label="Sort teams"><option value="rating">Highest rated</option><option value="rising">Biggest risers</option><option value="falling">Biggest fallers</option><option value="attack">Best attack</option><option value="defence">Best defence</option></select>
+    </div>
+    <div class="market-legend"><span class="chip buy">BUY</span> results favour a pick on this <span class="chip hold">HOLD</span> no clear edge <span class="chip sell">SELL</span> results run against it</div>
+    <div id="market-grid" class="market-grid"></div>
+    <p class="small-note">Signals summarise past results and need at least 3 completed games. They are not predictions or guarantees, and the payout multiplier on every pick already comes from the same ratings, so a BUY does not mean extra credits. Credits are virtual.</p>
+  </section>
+
   <section id="predictions" class="page">
     <div class="page-heading"><span class="tag">YOUR ACTIVITY</span><h1>MY PICKS</h1><p>Picks are saved to your account and settled automatically when the match result is final.</p></div>
     <div id="my-predictions"></div>
@@ -92,6 +110,9 @@
       <h2>College football</h2>
       <p>College Football Data needs an API key. The key now lives on the server, so it is never sent to players' browsers. Set the <code>CFBD_API_KEY</code> environment variable and restart the server.</p>
       <div id="cfb-connection" class="connection warn">College football feed: waiting</div><hr>
+      <h2>Storage</h2>
+      <p>Where accounts, picks and leagues are saved.</p>
+      <div id="storage-status" class="connection warn">Checking storage…</div><hr>
       <h2>Refresh</h2>
       <p>Fixtures and results refresh automatically every minute.</p>
       <button id="refresh-now" class="secondary-btn">REFRESH DATA NOW</button>
@@ -129,6 +150,7 @@
 
 <footer>VANTASY · FREE SPORTS PREDICTION GAME · VIRTUAL CREDITS ONLY</footer>
 <script src="model.js"></script>
+<script src="field.js"></script>
 <script src="script.js"></script>
 </body>
 </html>

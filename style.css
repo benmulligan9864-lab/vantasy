@@ -88,3 +88,30 @@ footer{border-top:1px solid var(--border);padding:30px;text-align:center;color:v
 @media(max-width:650px){.league-forms,.lineup-cols{grid-template-columns:1fr}.board-row{grid-template-columns:34px 1fr auto}.board-row .sub-col{display:none}}
 .lineup-cols>div{max-height:420px;overflow:auto;padding-right:4px}
 .leader-line{display:flex;justify-content:space-between;gap:10px;font-size:12px;padding:5px 0;border-bottom:1px solid #1d2a31;color:#dbe3e6}.leader-line span{color:var(--muted)}
+
+/* ---- brand, field view, team market ---- */
+.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit}.brand-mark{width:40px;height:40px;display:block}
+.fv-svg{width:100%;height:auto;display:block;border-radius:8px;margin:8px 0}
+.fv-n{fill:#fff;font:700 15px Arial,sans-serif}.fv-p{fill:#fff;font:700 11px Arial,sans-serif;paint-order:stroke;stroke:rgba(0,0,0,.75);stroke-width:3px}
+.fv-yd{fill:#fff;fill-opacity:.45;font:700 34px Arial,sans-serif}.fv-ez{fill:#fff;font:900 26px Arial,sans-serif;letter-spacing:3px}
+.fv-legend{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:#c3cdd1;margin:6px 0}.fv-legend i{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:6px}
+.down-bar{display:flex;gap:14px;flex-wrap:wrap;align-items:center;background:#0c1318;border:1px solid var(--border);border-radius:8px;padding:10px 14px;margin-bottom:8px;font-size:12px;color:#cbd5d9}
+.down-bar b{color:#ffd400;font-size:20px}.down-bar .rz{font-style:normal;background:#5b2020;color:#ff9b9b;border-radius:20px;padding:3px 9px;font-size:10px;font-weight:bold}
+.fv-ovals{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.fv-oval h4{font-size:12px;color:var(--green);margin-bottom:2px}
+.market-tools{display:flex;gap:10px;margin:0 0 12px}.market-tools input{flex:2;margin:0}.market-tools select{flex:1;margin:0}
+.market-legend{font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+.market-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:0 0 20px}
+.team-card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px}
+.team-head{display:flex;align-items:center;gap:12px}.team-head .nm{flex:1;min-width:0;font-weight:bold;overflow:hidden;text-overflow:ellipsis}.team-head .nm small{display:block;color:var(--muted);font-weight:normal;font-size:11px}
+.price{text-align:right}.price strong{display:block;font-size:26px;color:var(--green);line-height:1}.price span{font-size:12px;font-weight:bold}
+.up{color:var(--green)}.down{color:#ff8a80}.flat{color:var(--muted)}
+.team-mid{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:12px 0}
+.spark{width:130px;height:36px;flex:none}.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{display:inline-block;font-size:10px;font-weight:bold;border-radius:20px;padding:4px 9px;background:#26343b;color:#d6e0e4;cursor:help}
+.chip.buy{background:#145c38;color:#9ef0bb}.chip.sell{background:#5b2020;color:#ff9b9b}.chip.hold{background:#382e18;color:#f5d58a}
+.team-next{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-top:12px}.team-next .secondary-btn{padding:6px 10px;font-size:11px}
+.low-data{font-size:12px;color:var(--muted);margin-top:10px}
+@media(max-width:900px){.market-grid,.fv-ovals{grid-template-columns:1fr}}
+
+/* header fit */
+header{gap:16px}nav{gap:2px}nav button{padding:10px 8px;font-size:13px}
