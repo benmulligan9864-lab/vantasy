@@ -5,6 +5,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const Model = require("./model.js");
 
 const PORT = process.env.PORT || 3000;
@@ -19,8 +20,13 @@ const DAILY_BONUS = Number(process.env.DAILY_BONUS) || 100;   // credits for the
 const BONUS_TZ = process.env.BONUS_TZ || "Australia/Melbourne"; // timezone that decides when "a new day" starts
 const ESPN = "https://site.api.espn.com/apis/site/v2/sports/";
 const ESPN_PATH = { NFL: "football/nfl", NHL: "hockey/nhl", "College Football": "football/college-football", AFL: "australian-football/afl",
-  NBA: "basketball/nba", "Premier League": "soccer/eng.1", "A-League": "soccer/aus.1", NRL: "rugby-league/3" };
-const SLUG = { NFL: "nfl", NHL: "nhl", NBA: "nba", "Premier League": "epl", "A-League": "aleague", NRL: "nrl" };
+  NBA: "basketball/nba", "Premier League": "soccer/eng.1", "A-League": "soccer/aus.1", NRL: "rugby-league/3",
+  MLB: "baseball/mlb", NBL: "basketball/nbl", "College Basketball": "basketball/mens-college-basketball", "Champions League": "soccer/uefa.champions",
+  "La Liga": "soccer/esp.1", "Rugby Union": "rugby/270557", Cricket: "cricket/8044" };
+const SLUG = { NFL: "nfl", NHL: "nhl", NBA: "nba", "Premier League": "epl", "A-League": "aleague", NRL: "nrl", MLB: "mlb", NBL: "nbl", "College Basketball": "cbb",
+  "Champions League": "ucl", "La Liga": "laliga", "Rugby Union": "rugby", Cricket: "cricket" };
+// Rugby union pulls several real competitions into one tab.
+const RUGBY_COMPS = [["rugby/270557", "United Rugby Championship"], ["rugby/180659", "Six Nations"], ["rugby/242041", "Super Rugby Pacific"], ["rugby/289234", "Test match"]];
 const STREAK_STEP = Number(process.env.STREAK_STEP) || 10, STREAK_MAX = Number(process.env.STREAK_MAX_BONUS) || 200, COMBO_MAX_ODDS = 200;
 const RESEND_KEY = process.env.RESEND_API_KEY || "", MAIL_FROM = process.env.MAIL_FROM || "Vantasy <onboarding@resend.dev>";
 const SITE_URL = (process.env.SITE_URL || "").replace(/\/$/, "");
@@ -87,8 +93,10 @@ const SECURITY = {
   "Content-Security-Policy": "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'"
 };
 function send(res, status, data, type = "application/json; charset=utf-8", extra = {}) {
-  res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", ...SECURITY, ...extra });
-  res.end(typeof data === "string" ? data : JSON.stringify(data));
+  const body = typeof data === "string" ? data : JSON.stringify(data);
+  const gz = body.length > 2048 && /\bgzip\b/.test(String(res.req?.headers["accept-encoding"] || ""));
+  res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", ...(gz ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" } : {}), ...SECURITY, ...extra });
+  res.end(gz ? zlib.gzipSync(body) : body);
 }
 function clientIp(req) {
   if (TRUST_PROXY) { const f = req.headers["x-forwarded-for"]; if (f) return String(f).split(",")[0].trim(); }
@@ -139,7 +147,23 @@ function pendingStakes() {
   return m;
 }
 function publicUser(u, pend = pendingStakes()) {
-  return { id: u.id, username: u.username, credits: round2(u.credits), total: round2(u.credits + (pend[u.id] || 0)), streak: u.streak || 0 };
+  const lv = levelOf(u.xp || 0);
+  return { id: u.id, username: u.username, credits: round2(u.credits), total: round2(u.credits + (pend[u.id] || 0)), streak: u.streak || 0, xp: u.xp || 0, ...lv };
+}
+// ---------- XP and levels ----------
+// Level n needs 50*n*(n-1) XP in total: level 2 at 100, level 5 at 1,000, level 10 at 4,500.
+const LEVEL_TITLES = [[1, "Rookie"], [3, "Regular"], [5, "Sharp"], [8, "Pro"], [12, "Expert"], [16, "Elite"], [20, "Legend"]];
+const xpFor = n => 50 * n * (n - 1);
+function levelOf(xp) {
+  let level = 1; while (xpFor(level + 1) <= xp) level++;
+  const title = LEVEL_TITLES.filter(t => level >= t[0]).pop()[1];
+  return { level, title, levelXp: xp - xpFor(level), levelNeed: xpFor(level + 1) - xpFor(level) };
+}
+function awardXp(user, n) {
+  const before = levelOf(user.xp || 0).level;
+  user.xp = (user.xp || 0) + n;
+  const after = levelOf(user.xp).level;
+  for (let l = before + 1; l <= after; l++) { const bonus = 25 * l; user.credits = round2(user.credits + bonus); notify(user, `Level up! You reached level ${l} (${levelOf(xpFor(l)).title}). +${bonus} credits`); }
 }
 function board(userIds) {
   const pend = pendingStakes(), stats = {};
@@ -167,48 +191,114 @@ function claimDailyBonus(user) {
   user.lastBonusDay = today;
   const bonus = Math.min(STREAK_MAX, DAILY_BONUS + (user.streak - 1) * STREAK_STEP);
   user.credits = round2(user.credits + bonus);
+  awardXp(user, 15);
   checkAchievements(user);
   saveDb();
   return { bonus, streak: user.streak };
 }
 const userPicks = id => db.picks.filter(p => p.userId === id);
+const legsOf = p => p.legs ? p.legs : [p];
 function userStats(user) {
   const picks = userPicks(user.id), settled = picks.filter(p => p.status === "won" || p.status === "lost").sort((a, b) => a.settledAt - b.settledAt);
   let best = 0, run = 0, net = 0;
   settled.forEach(p => { if (p.status === "won") { run++; best = Math.max(best, run); net += p.payout - p.stake; } else { run = 0; net -= p.stake; } });
-  const won = settled.filter(p => p.status === "won"), leagues = {};
-  picks.forEach(p => { if (!p.legs) leagues[p.league] = (leagues[p.league] || 0) + 1; });
+  const won = settled.filter(p => p.status === "won"), leagues = {}, sports = new Set(), bySport = {};
+  picks.forEach(p => {
+    if (!p.legs) leagues[p.league] = (leagues[p.league] || 0) + 1;
+    legsOf(p).forEach(l => sports.add(l.league));
+    if (!p.legs) {
+      const b = bySport[p.league] || (bySport[p.league] = { league: p.league, picks: 0, won: 0, lost: 0, net: 0 });
+      b.picks++; if (p.status === "won") { b.won++; b.net += p.payout - p.stake; } if (p.status === "lost") { b.lost++; b.net -= p.stake; }
+    }
+  });
   const fav = Object.entries(leagues).sort((a, b) => b[1] - a[1])[0];
+  const wonSingles = won.filter(p => !p.legs), wonIn = lg => wonSingles.some(p => p.league === lg);
   return { picks: picks.length, settled: settled.length, won: won.length, lost: settled.length - won.length, winRate: settled.length ? Math.round(100 * won.length / settled.length) : null,
-    net: round2(net), bestWinStreak: best, combos: picks.filter(p => p.legs).length, favourite: fav ? fav[0] : null,
-    underdogWin: won.some(p => !p.legs && p.odds >= 3), comboWin: won.some(p => !!p.legs), bigWin: won.some(p => p.payout >= 500), inLeague: db.leagues.some(l => l.members.includes(user.id)) };
+    net: round2(net), bestWinStreak: best, combos: picks.filter(p => p.legs).length, favourite: fav ? fav[0] : null, sportsCount: sports.size,
+    bySport: Object.values(bySport).map(b => ({ ...b, net: round2(b.net) })).sort((a, b) => b.picks - a.picks),
+    underdogWin: won.some(p => !p.legs && p.odds >= 3), comboWin: won.some(p => !!p.legs), bigWin: won.some(p => p.payout >= 500), inLeague: db.leagues.some(l => l.members.includes(user.id)),
+    ufcMethod: wonSingles.some(p => p.league === "UFC" && /^(prop:method|market:(ko|sub|dist|r1))/.test(p.key || "")), raceWin: wonIn("Formula 1") || wonIn("NASCAR"),
+    cricketWin: wonIn("Cricket"), rugbyWin: wonIn("Rugby Union"), longshot: wonSingles.some(p => p.odds >= 10), comboBig: won.some(p => p.legs && p.legs.length >= 4) };
 }
 const BADGES = [
   { id: "first_pick", name: "First pick", desc: "Place your first pick", reward: 25, test: s => s.picks >= 1 },
   { id: "first_win", name: "First win", desc: "Win a pick", reward: 25, test: s => s.won >= 1 },
   { id: "hot5", name: "Called 5 in a row", desc: "Win 5 picks in a row", reward: 100, test: s => s.bestWinStreak >= 5 },
   { id: "underdog", name: "Backed an underdog", desc: "Win a single pick that pays 3× or more", reward: 50, test: s => s.underdogWin },
+  { id: "longshot", name: "Long shot", desc: "Win a single pick that pays 10× or more", reward: 150, test: s => s.longshot },
   { id: "combo_win", name: "Combo king", desc: "Win a combo ticket", reward: 100, test: s => s.comboWin },
+  { id: "combo4", name: "Four-leg legend", desc: "Win a combo with 4 or more picks", reward: 200, test: s => s.comboBig },
   { id: "big_win", name: "Big win", desc: "Win 500+ credits on one pick", reward: 100, test: s => s.bigWin },
+  { id: "octagon", name: "Octagon oracle", desc: "Win a UFC method, round or distance pick", reward: 75, test: s => s.ufcMethod },
+  { id: "chequered", name: "Chequered flag", desc: "Win a Formula 1 or NASCAR pick", reward: 50, test: s => s.raceWin },
+  { id: "howzat", name: "Howzat!", desc: "Win a cricket pick", reward: 40, test: s => s.cricketWin },
+  { id: "try_time", name: "Try time", desc: "Win a rugby union pick", reward: 40, test: s => s.rugbyWin },
+  { id: "allrounder", name: "All-rounder", desc: "Make picks in 6 different sports", reward: 75, test: s => s.sportsCount >= 6 },
+  { id: "globetrotter", name: "Globetrotter", desc: "Make picks in 12 different sports", reward: 150, test: s => s.sportsCount >= 12 },
+  { id: "century", name: "Century", desc: "Place 100 picks", reward: 200, test: s => s.picks >= 100 },
+  { id: "in_green", name: "In the green", desc: "Reach +1,000 net profit from settled picks", reward: 150, test: s => s.net >= 1000 },
   { id: "login7", name: "Seven-day streak", desc: "Log in 7 days in a row", reward: 100, test: (s, u) => (u.streak || 0) >= 7 },
+  { id: "login30", name: "Month of form", desc: "Log in 30 days in a row", reward: 400, test: (s, u) => (u.streak || 0) >= 30 },
+  { id: "level5", name: "Rising star", desc: "Reach level 5", reward: 100, test: (s, u) => levelOf(u.xp || 0).level >= 5 },
+  { id: "level10", name: "Seasoned", desc: "Reach level 10", reward: 250, test: (s, u) => levelOf(u.xp || 0).level >= 10 },
+  { id: "daily10", name: "Daily grinder", desc: "Complete 10 daily challenges", reward: 100, test: (s, u) => Object.keys(u.dailyDone || {}).filter(k => !k.endsWith(":sweep")).length >= 10 },
+  { id: "sweep", name: "Clean sweep", desc: "Finish all 3 daily challenges in one day", reward: 75, test: (s, u) => Object.keys(u.dailyDone || {}).some(k => k.endsWith(":sweep")) },
   { id: "league", name: "Team player", desc: "Join or create a friends league", reward: 25, test: s => s.inLeague }
 ];
 const GOALS = [
   { id: "place5", name: "Place 5 picks", target: 5, reward: 30, progress: w => w.placed },
   { id: "win3", name: "Win 3 picks", target: 3, reward: 50, progress: w => w.won },
-  { id: "sports3", name: "Pick across 3 different sports", target: 3, reward: 40, progress: w => w.sports }
+  { id: "sports3", name: "Pick across 3 different sports", target: 3, reward: 40, progress: w => w.sports },
+  { id: "combo2", name: "Place 2 combos", target: 2, reward: 40, progress: w => w.combos },
+  { id: "staked500", name: "Stake 500 credits in total", target: 500, reward: 60, progress: w => w.staked }
 ];
 function weekProgress(user, wk) {
   const mine = userPicks(user.id), placed = mine.filter(p => weekStart(dayKey(p.createdAt)) === wk), sports = new Set();
-  placed.forEach(p => p.legs ? p.legs.forEach(l => sports.add(l.league)) : sports.add(p.league));
-  return { placed: placed.length, sports: sports.size, won: mine.filter(p => p.status === "won" && p.settledAt && weekStart(dayKey(p.settledAt)) === wk).length };
+  placed.forEach(p => legsOf(p).forEach(l => sports.add(l.league)));
+  return { placed: placed.length, sports: sports.size, combos: placed.filter(p => p.legs).length, staked: placed.reduce((t, p) => t + p.stake, 0),
+    won: mine.filter(p => p.status === "won" && p.settledAt && weekStart(dayKey(p.settledAt)) === wk).length };
 }
-// Awards any newly earned badges and weekly goals (each pays credits once). The caller saves the database.
+// ---------- daily challenges: 3 new ones every day, the same for every player ----------
+const NEW_SPORTS = ["UFC", "Formula 1", "NASCAR", "Cricket", "Rugby Union", "NBL", "College Basketball", "MLB", "Champions League", "La Liga"];
+const DAILY_POOL = [
+  { id: "place3", name: "Place 3 picks today", target: 3, reward: 30, progress: d => d.placed },
+  { id: "place6", name: "Place 6 picks today", target: 6, reward: 50, progress: d => d.placed },
+  { id: "sports2", name: "Pick in 2 different sports today", target: 2, reward: 35, progress: d => d.sports },
+  { id: "sports4", name: "Pick in 4 different sports today", target: 4, reward: 60, progress: d => d.sports },
+  { id: "combo", name: "Place a combo today", target: 1, reward: 35, progress: d => d.combos },
+  { id: "prop", name: "Place a prop pick (method, margin band, podium…)", target: 1, reward: 35, progress: d => d.props },
+  { id: "market", name: "Place 2 game prediction picks", target: 2, reward: 30, progress: d => d.markets },
+  { id: "dog", name: "Back an underdog paying 2.5× or more", target: 1, reward: 40, progress: d => d.dogs },
+  { id: "win1", name: "Have a pick win today", target: 1, reward: 40, progress: d => d.won },
+  { id: "new2", name: "Pick in 2 of the new sports (UFC, F1, NASCAR, cricket, rugby union, NBL, college hoops, MLB, UCL, La Liga)", target: 2, reward: 45, progress: d => d.newSports },
+  { id: "stake100", name: "Stake 100 credits today", target: 100, reward: 30, progress: d => d.staked }
+];
+function dailyFor(dk) {
+  let h = 0; for (const c of dk) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const pool = [...DAILY_POOL], out = [];
+  while (out.length < 3) { h = (h * 1103515245 + 12345) >>> 0; out.push(pool.splice(h % pool.length, 1)[0]); }
+  return out;
+}
+function dayProgress(user, dk) {
+  const mine = userPicks(user.id), placed = mine.filter(p => dayKey(p.createdAt) === dk), sports = new Set();
+  placed.forEach(p => legsOf(p).forEach(l => sports.add(l.league)));
+  const types = placed.flatMap(p => legsOf(p).map(l => l.type));
+  return { placed: placed.length, sports: sports.size, combos: placed.filter(p => p.legs).length, props: types.filter(t => t === "prop" || t === "race").length,
+    markets: types.filter(t => t === "market").length, dogs: placed.filter(p => !p.legs && p.odds >= 2.5).length, staked: placed.reduce((t, p) => t + p.stake, 0),
+    newSports: [...sports].filter(x => NEW_SPORTS.includes(x)).length, won: mine.filter(p => p.status === "won" && p.settledAt && dayKey(p.settledAt) === dk).length };
+}
+// Awards any newly earned badges, weekly goals and daily challenges (each pays credits and XP once). The caller saves the database.
 function checkAchievements(user) {
-  const s = userStats(user), wk = weekStart(dayKey()), w = weekProgress(user, wk);
-  user.badges = user.badges || {}; user.goalsDone = user.goalsDone || {};
-  BADGES.forEach(b => { if (!user.badges[b.id] && b.test(s, user)) { user.badges[b.id] = Date.now(); user.credits = round2(user.credits + b.reward); notify(user, `Badge unlocked: ${b.name} (+${b.reward} credits)`); } });
-  GOALS.forEach(g => { const k = `${wk}:${g.id}`; if (!user.goalsDone[k] && g.progress(w) >= g.target) { user.goalsDone[k] = Date.now(); user.credits = round2(user.credits + g.reward); notify(user, `Weekly goal complete: ${g.name} (+${g.reward} credits)`); } });
+  const wk = weekStart(dayKey()), w = weekProgress(user, wk), dk = dayKey(), d = dayProgress(user, dk);
+  user.badges = user.badges || {}; user.goalsDone = user.goalsDone || {}; user.dailyDone = user.dailyDone || {};
+  GOALS.forEach(g => { const k = `${wk}:${g.id}`; if (!user.goalsDone[k] && g.progress(w) >= g.target) { user.goalsDone[k] = Date.now(); user.credits = round2(user.credits + g.reward); awardXp(user, 40); notify(user, `Weekly goal complete: ${g.name} (+${g.reward} credits)`); } });
+  const today = dailyFor(dk);
+  today.forEach(c => { const k = `${dk}:${c.id}`; if (!user.dailyDone[k] && c.progress(d) >= c.target) { user.dailyDone[k] = Date.now(); user.credits = round2(user.credits + c.reward); awardXp(user, 30); notify(user, `Daily challenge done: ${c.name} (+${c.reward} credits)`); } });
+  if (!user.dailyDone[`${dk}:sweep`] && today.every(c => user.dailyDone[`${dk}:${c.id}`])) { user.dailyDone[`${dk}:sweep`] = Date.now(); user.credits = round2(user.credits + 50); awardXp(user, 50); notify(user, "Daily sweep! All 3 challenges done (+50 credits)"); }
+  for (let pass = 0; pass < 2; pass++) { // a badge's XP can unlock a level badge
+    const s = userStats(user);
+    BADGES.forEach(b => { if (!user.badges[b.id] && b.test(s, user)) { user.badges[b.id] = Date.now(); user.credits = round2(user.credits + b.reward); awardXp(user, 50); notify(user, `Badge unlocked: ${b.name} (+${b.reward} credits)`); } });
+  }
 }
 const titlesOf = id => db.champions.filter(c => c.userId === id).length;
 // Net profit per user from picks settled in one week or month. Daily bonuses and badge rewards are not counted.
@@ -271,7 +361,10 @@ function nflSituation(comp, e) {
   return { down: Number(s.down), distance: dist, text: s.downDistanceText || s.shortDownDistanceText || "", possessionId: s.possession ?? null, x, dir,
     fdX: x == null ? null : Math.max(0, Math.min(100, x + dir * dist)), isRedZone: !!s.isRedZone, homeTimeouts: s.homeTimeouts ?? null, awayTimeouts: s.awayTimeouts ?? null };
 }
-function espnEvent(league, ev) {
+// Cricket scores come as text such as "180/6 (20 ov)". The runs are used as the score.
+const cricketRuns = v => { const m = String(v ?? "").match(/^\s*(\d+)/); return m ? Number(m[1]) : null; };
+const teamRecord = c => { const r = (c.records || []).find(x => x.type === "total" || x.name === "overall" || x.name === "All Splits") || (c.records || [])[0]; return r && r.summary ? String(r.summary) : null; };
+function espnEvent(league, ev, espnPath, compName) {
   const comp = ev.competitions?.[0] || {}, cs = comp.competitors || [];
   const h = cs.find(t => t.homeAway === "home") || cs[0] || {}, a = cs.find(t => t.homeAway === "away") || cs[1] || {};
   const st = ev.status?.type || {};
@@ -286,8 +379,20 @@ function espnEvent(league, ev) {
     date: ev.date, startMs: Date.parse(ev.date) || null, venue: comp.venue?.fullName || "Venue not listed",
     round: league === "NFL" ? (ev.week?.number ? `Week ${ev.week.number}` : "NFL") : (ev.season?.name || league),
     status, statusText: st.detail || st.description || status,
-    homeScore: status === "upcoming" ? null : num(h.score), awayScore: status === "upcoming" ? null : num(a.score), source: "ESPN"
+    homeScore: status === "upcoming" ? null : num(h.score), awayScore: status === "upcoming" ? null : num(a.score), source: "ESPN",
+    espnPath: espnPath || ESPN_PATH[league], homeTeamRecord: teamRecord(h), awayTeamRecord: teamRecord(a)
   };
+  if (compName) out.round = compName + (ev.week?.number ? ` · Week ${ev.week.number}` : "");
+  const lines = c => (c.linescores || []).filter(l => Number(l.period) < 20).map(l => num(l.value ?? l.displayValue));
+  const hl = lines(h), al = lines(a);
+  if (status !== "upcoming" && hl.length && hl.length === al.length && hl.length <= 12) out.periods = { home: hl, away: al };
+  if (league === "Cricket") {
+    out.homeScoreText = h.score || null; out.awayScoreText = a.score || null;
+    out.homeScore = status === "upcoming" ? null : cricketRuns(h.score); out.awayScore = status === "upcoming" ? null : cricketRuns(a.score);
+    out.note = comp.note || ev.status?.summary || "";
+    // A finished match without both totals (washout, no result) cannot be graded, so it is left unsettled and later refunded.
+    if (status === "finished" && (out.homeScore == null || out.awayScore == null || out.homeScore === out.awayScore)) { out.homeScore = null; out.awayScore = null; out.statusText = out.note || "No result"; }
+  }
   if (league === "NFL" && status === "live") out.situation = nflSituation(comp, out);
   return out;
 }
@@ -296,14 +401,7 @@ async function loadNfl() {
   const d = await fetchJson(`${ESPN}football/nfl/scoreboard?limit=1000&dates=${year}&seasontype=2`);
   return (d.events || []).map(e => espnEvent("NFL", e));
 }
-async function loadNhl() {
-  const now = new Date(), y = now.getUTCMonth() < 6 ? now.getUTCFullYear() - 1 : now.getUTCFullYear();
-  const end = new Date(now.getTime() + 7 * 864e5).toISOString().slice(0, 10).replace(/-/g, "");
-  let d;
-  try { d = await fetchJson(`${ESPN}hockey/nhl/scoreboard?limit=1000&dates=${y}1001-${end}`); }
-  catch { d = await fetchJson(`${ESPN}hockey/nhl/scoreboard?limit=1000`); }
-  return (d.events || []).map(e => espnEvent("NHL", e));
-}
+async function loadNhl() { return loadEspnLeague("NHL"); }
 async function loadAfl() {
   const year = new Date().getFullYear(), base = "https://api.squiggle.com.au/?q=";
   const h = { "User-Agent": "Vantasy/1.0 (personal project)" };
@@ -368,25 +466,130 @@ async function loadBoxing() {
   });
 }
 
-function seasonStart(league) {
+// First month of the current season for each league, as [year, month index 0-11].
+function seasonStartMonth(league) {
   const n = new Date(), y = n.getUTCFullYear(), m = n.getUTCMonth();
-  const t = { NBA: [m >= 8 ? y : y - 1, "10"], "Premier League": [m >= 6 ? y : y - 1, "08"], "A-League": [m >= 8 ? y : y - 1, "10"], NRL: [y, "03"] }[league];
-  return `${t[0]}${t[1]}01`;
+  const t = { NBA: [m >= 8 ? y : y - 1, 9], NHL: [m >= 8 ? y : y - 1, 9], "Premier League": [m >= 6 ? y : y - 1, 7], "A-League": [m >= 8 ? y : y - 1, 9], NRL: [y, 2],
+    NBL: [m >= 7 ? y : y - 1, 8], "Champions League": [m >= 6 ? y : y - 1, 8], "La Liga": [m >= 6 ? y : y - 1, 7] }[league];
+  return t || [y, m];
 }
+const ymd = ms => new Date(ms).toISOString().slice(0, 10).replace(/-/g, "");
+// ESPN no longer accepts date ranges for most leagues, but it does accept a whole month (YYYYMM) or a single day.
+// This loads every month from `from` to `to` (each a [year, monthIndex]) and merges them.
+async function espnMonths(path, from, to, extra = "") {
+  const months = [];
+  for (let y = from[0], m = from[1]; y < to[0] || (y === to[0] && m <= to[1]); m++) { if (m > 11) { m = 0; y++; if (y > to[0] || (y === to[0] && m > to[1])) break; } months.push(`${y}${String(m + 1).padStart(2, "0")}`); }
+  const base = `${ESPN}${path}/scoreboard?limit=1000${extra}`;
+  const res = await Promise.allSettled(months.slice(-12).map(k => fetchJson(`${base}&dates=${k}`)));
+  let evs = res.filter(r => r.status === "fulfilled").flatMap(r => r.value.events || []);
+  if (!evs.length) evs = (await fetchJson(base)).events || [];
+  const seen = new Set();
+  return evs.filter(e => !seen.has(e.id) && seen.add(e.id));
+}
+const monthOffset = k => { const d = new Date(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + k); return [d.getUTCFullYear(), d.getUTCMonth()]; };
+// Keeps at most `maxBack` months of history so the biggest leagues stay fast.
+function seasonFrom(league, maxBack) { const s = seasonStartMonth(league), lim = monthOffset(-maxBack); return s[0] * 12 + s[1] >= lim[0] * 12 + lim[1] ? s : lim; }
 async function loadEspnLeague(league) {
-  const end = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10).replace(/-/g, "");
-  const base = `${ESPN}${ESPN_PATH[league]}/scoreboard?limit=1000`;
+  const back = { NBA: 3, NHL: 3 }[league] || 6;
+  return (await espnMonths(ESPN_PATH[league], seasonFrom(league, back), monthOffset(1))).map(e => espnEvent(league, e));
+}
+// College basketball has hundreds of games a week, so it loads single days around today.
+async function loadDays(league, back, ahead, extra = "") {
+  const now = Date.now(), base = `${ESPN}${ESPN_PATH[league]}/scoreboard?limit=500${extra}`, days = [];
+  for (let i = -back; i <= ahead; i++) days.push(ymd(now + i * 864e5));
+  const res = await Promise.allSettled(days.map(d => fetchJson(`${base}&dates=${d}`)));
+  const ok = res.filter(r => r.status === "fulfilled");
+  if (!ok.length) throw res[0].reason;
+  const seen = new Set();
+  return ok.flatMap(r => r.value.events || []).filter(e => !seen.has(e.id) && seen.add(e.id)).map(e => espnEvent(league, e));
+}
+async function loadRugby() {
+  const lists = await Promise.allSettled(RUGBY_COMPS.map(async ([p, name]) =>
+    (await espnMonths(p, monthOffset(-4), monthOffset(2))).map(e => espnEvent("Rugby Union", e, p, name))));
+  const ok = lists.filter(r => r.status === "fulfilled");
+  if (!ok.length) throw lists[0].reason;
+  const seen = new Set();
+  return ok.flatMap(r => r.value).filter(e => !seen.has(e.id) && seen.add(e.id));
+}
+async function loadCricket() {
+  const y = new Date().getUTCFullYear(), base = `${ESPN}${ESPN_PATH.Cricket}/scoreboard?limit=500`;
+  const lists = await Promise.allSettled([`${base}&dates=${y}`, `${base}&dates=${y + 1}`, base].map(u => fetchJson(u)));
+  const ok = lists.filter(r => r.status === "fulfilled");
+  if (!ok.length) throw lists[0].reason;
+  const seen = new Set();
+  return ok.flatMap(r => r.value.events || []).filter(e => !seen.has(e.id) && seen.add(e.id)).map(e => espnEvent("Cricket", e));
+}
+// UFC: every bout on a card becomes its own match. Corner 1 is listed first.
+const UFC_METHOD = t => /kotko|ko\b|tko|knockout/i.test(t) ? "KO" : /submission/i.test(t) ? "SUB" : /decision/i.test(t) ? "DEC" : null;
+async function loadUfc() {
+  const now = Date.now();
   let d;
-  try { d = await fetchJson(`${base}&dates=${seasonStart(league)}-${end}`); } catch { d = await fetchJson(base); }
-  return (d.events || []).map(e => espnEvent(league, e));
+  try { d = await fetchJson(`${ESPN}mma/ufc/scoreboard?limit=200&dates=${ymd(now - 75 * 864e5)}-${ymd(now + 60 * 864e5)}`); } catch { d = await fetchJson(`${ESPN}mma/ufc/scoreboard`); }
+  const out = [];
+  (d.events || []).forEach(ev => {
+    const comps = ev.competitions || [];
+    comps.forEach((c, i) => {
+      const cs = [...(c.competitors || [])].sort((x, y) => (x.order || 0) - (y.order || 0));
+      if (cs.length < 2) return;
+      const [A, B] = cs, st = c.status?.type || ev.status?.type || {};
+      const status = st.state === "post" ? "finished" : st.state === "in" ? "live" : "upcoming";
+      const name = x => x.athlete?.displayName || x.athlete?.fullName || "Fighter";
+      const rec = x => recordOf({ record: (x.records || [])[0]?.summary });
+      const winText = (c.details || []).map(x => x.type?.text || "").find(t => /winner/i.test(t)) || "";
+      const fin = status === "finished" && (A.winner || B.winner);
+      const rounds = c.format?.regulation?.periods || (i === comps.length - 1 ? 5 : 3);
+      const slot = i === comps.length - 1 ? "Main event" : i === comps.length - 2 ? "Co-main event" : i >= comps.length - 5 ? "Main card" : "Prelims";
+      out.push({
+        id: `ufc-${c.id}`, sourceId: c.id, league: "UFC", sport: "UFC", kind: "fight", home: name(A), away: name(B),
+        homeLogo: A.athlete?.flag?.href || null, awayLogo: B.athlete?.flag?.href || null, homeCountry: A.athlete?.flag?.alt || "", awayCountry: B.athlete?.flag?.alt || "",
+        homeRecord: rec(A), awayRecord: rec(B), date: c.date || ev.date, startMs: Date.parse(c.date || ev.date) || null,
+        venue: [c.venue?.fullName || ev.venues?.[0]?.fullName, c.venue?.address?.city].filter(Boolean).join(", ") || "Venue not listed",
+        round: `${ev.name} · ${c.type?.abbreviation || "Bout"} · ${slot}`, card: ev.name, weightClass: c.type?.abbreviation || "", slot, rounds,
+        status, statusText: st.detail || st.description || status,
+        homeScore: fin ? (A.winner ? 1 : 0) : null, awayScore: fin ? (B.winner ? 1 : 0) : null,
+        method: fin ? UFC_METHOD(winText) : null, endRound: fin ? (c.status?.period || null) : null, endClock: fin ? (c.status?.displayClock || "") : "", source: "ESPN"
+      });
+    });
+  });
+  return out;
+}
+// Motorsport: one entry per race weekend. Entrants come from the race itself, or from the most recent race when not yet listed.
+const RACE_PATH = { "Formula 1": "racing/f1", NASCAR: "racing/nascar-premier" };
+async function loadRacing(league) {
+  const y = new Date().getUTCFullYear(), base = `${ESPN}${RACE_PATH[league]}/scoreboard?limit=200`;
+  const lists = await Promise.allSettled([`${base}&dates=${y}`, `${base}&dates=${y + 1}`].map(u => fetchJson(u)));
+  const ok = lists.filter(r => r.status === "fulfilled");
+  if (!ok.length) throw lists[0].reason;
+  const seen = new Set(), evs = ok.flatMap(r => r.value.events || []).filter(e => !seen.has(e.id) && seen.add(e.id));
+  const slug = league === "NASCAR" ? "nascar" : "f1";
+  const list = evs.map(ev => {
+    const comps = ev.competitions || [], race = comps.find(c => /race/i.test(c.type?.abbreviation || c.type?.text || "")) || comps[comps.length - 1] || {};
+    const st = race.status?.type || ev.status?.type || {};
+    const status = st.state === "post" ? "finished" : st.state === "in" ? "live" : "upcoming";
+    const drivers = (race.competitors || []).map(x => ({ name: x.athlete?.displayName || "Driver", flag: x.athlete?.flag?.href || null, country: x.athlete?.flag?.alt || "",
+      pos: num(x.order), team: x.team?.displayName || x.vehicle?.manufacturer || "" }));
+    const results = status === "finished" ? drivers.filter(x => x.pos).sort((a, b) => a.pos - b.pos) : [];
+    return { id: `${slug}-${ev.id}`, sourceId: ev.id, league, sport: league, kind: "race", home: ev.name || "Race", away: "", raceName: ev.shortName || ev.name,
+      date: race.date || ev.date, startMs: Date.parse(race.date || ev.date) || null, venue: ev.circuit?.fullName || race.venue?.fullName || "Circuit not listed",
+      round: league, status, statusText: st.detail || st.description || status, homeScore: null, awayScore: null, drivers, results,
+      sessions: comps.map(c => ({ name: c.type?.abbreviation || "Session", date: c.date, state: c.status?.type?.state || "pre" })), source: "ESPN" };
+  }).sort((a, b) => (a.startMs || 0) - (b.startMs || 0));
+  // fill entry lists for races that have not published one yet
+  let last = [];
+  list.forEach(e => { if (e.drivers.length) last = e.drivers; else e.drivers = last.map(d => ({ ...d, pos: null })); });
+  return list;
 }
 const LOADERS = { AFL: loadAfl, NFL: loadNfl, NHL: loadNhl, NBA: () => loadEspnLeague("NBA"), "Premier League": () => loadEspnLeague("Premier League"),
-  "A-League": () => loadEspnLeague("A-League"), NRL: () => loadEspnLeague("NRL"), "College Football": loadCfb, Boxing: loadBoxing };
+  "A-League": () => loadEspnLeague("A-League"), NRL: () => loadEspnLeague("NRL"), "College Football": loadCfb, Boxing: loadBoxing,
+  UFC: loadUfc, "Formula 1": () => loadRacing("Formula 1"), NASCAR: () => loadRacing("NASCAR"), Cricket: loadCricket, "Rugby Union": loadRugby,
+  NBL: () => loadEspnLeague("NBL"), "College Basketball": () => loadDays("College Basketball", 7, 4, "&groups=50"),
+  MLB: async () => (await espnMonths(ESPN_PATH.MLB, monthOffset(-2), monthOffset(2))).map(e => espnEvent("MLB", e)),
+  "Champions League": () => loadEspnLeague("Champions League"), "La Liga": () => loadEspnLeague("La Liga") };
 let eventState = { list: [], feeds: {}, at: 0 }, inflight = null;
 const feedAt = {};
 // Live leagues refresh every 30s (AFL 60s), leagues with a game starting soon every minute, everything else every 5 minutes.
 function ttlFor(league) {
-  if (league === "Boxing") return 30 * 60e3;
+  if (league === "Boxing" || league === "Formula 1" || league === "NASCAR") return league === "Boxing" ? 30 * 60e3 : (eventState.list.some(e => e.league === league && e.status === "live") ? 60e3 : 15 * 60e3);
   const ev = eventState.list.filter(e => e.league === league), now = Date.now();
   if (ev.some(e => e.status === "live")) return league === "AFL" ? 60e3 : 30e3;
   if (ev.some(e => e.status === "upcoming" && e.startMs && Math.abs(e.startMs - now) < 3 * 3600e3)) return 60e3;
@@ -413,7 +616,7 @@ async function getEvents() {
   }
   return eventState;
 }
-const canPick = e => e.league !== "Boxing" && e.status === "upcoming" && (e.startMs == null || e.startMs > Date.now());
+const canPick = e => e.league !== "Boxing" && e.status === "upcoming" && (e.startMs == null || e.startMs > Date.now()) && (e.kind !== "race" || e.drivers.length > 1);
 
 // ---------- settlement ----------
 let settling = false;
@@ -422,7 +625,7 @@ function settleCombo(p, user, map, now) {
   p.legs.forEach(l => {
     if (l.status !== "pending") return;
     const e = map.get(l.eventId);
-    if (isFinal(e)) { l.status = Model.grade(l, e) ? "won" : "lost"; changed = true; }
+    if (Model.isSettled(e)) { const g = Model.grade(l, e); l.status = g === null ? "void" : g ? "won" : "lost"; changed = true; }
     else if (l.startMs && now - l.startMs > VOID_AFTER_MS && (!e || e.status !== "live")) { l.status = "void"; changed = true; }
   });
   const lost = p.legs.some(l => l.status === "lost");
@@ -431,7 +634,7 @@ function settleCombo(p, user, map, now) {
   if (lost) { p.status = "lost"; p.payout = 0; notify(user, `Combo lost: ${p.label}`); }
   else if (!wins.length) { p.status = "void"; p.payout = p.stake; user.credits = round2(user.credits + p.stake); notify(user, `Combo refunded: ${p.label}`); }
   else {
-    p.odds = Math.min(COMBO_MAX_ODDS, round2(wins.reduce((t, l) => t * l.odds, 1))); p.status = "won"; p.payout = round2(p.stake * p.odds);
+    p.odds = Math.min(COMBO_MAX_ODDS, round2(wins.reduce((t, l) => t * l.odds, 1))); p.status = "won"; p.payout = round2(p.stake * p.odds); awardXp(user, 30 + 10 * wins.length);
     user.credits = round2(user.credits + p.payout); notify(user, `Combo won! +${p.payout} credits (${p.label})`);
   }
   p.settledAt = now;
@@ -449,9 +652,12 @@ async function settle() {
       if (!user) continue;
       if (p.legs) { if (settleCombo(p, user, map, now)) { changed = true; touched.add(user.id); } continue; }
       const e = map.get(p.eventId);
-      if (isFinal(e)) {
-        const win = Model.grade(p, e);
-        p.status = win ? "won" : "lost"; p.payout = win ? round2(p.stake * p.odds) : 0; user.credits = round2(user.credits + p.payout); p.settledAt = now;
+      const win = Model.isSettled(e) ? Model.grade(p, e) : undefined;
+      if (win === null) { // result can't decide this pick (for example a UFC method pick with no method published)
+        p.status = "void"; p.payout = p.stake; user.credits = round2(user.credits + p.stake); p.settledAt = now;
+        notify(user, `Pick refunded (result could not decide it): ${p.label} (${p.match})`); changed = true; touched.add(user.id);
+      } else if (win !== undefined) {
+        p.status = win ? "won" : "lost"; if (win) awardXp(user, 20 + Math.min(40, Math.round(p.odds * 5))); p.payout = win ? round2(p.stake * p.odds) : 0; user.credits = round2(user.credits + p.payout); p.settledAt = now;
         notify(user, win ? `Your pick won! +${p.payout} credits: ${p.label} (${p.match})` : `Your pick lost: ${p.label} (${p.match})`);
         changed = true; touched.add(user.id);
       } else if (p.startMs && now - p.startMs > VOID_AFTER_MS && (!e || e.status !== "live")) {
@@ -477,7 +683,8 @@ const player = x => ({
 async function findAflEspnEvent(e) {
   const t = e.startMs || Date.parse(e.date); if (!t) return null;
   const f = ms => new Date(ms).toISOString().slice(0, 10).replace(/-/g, "");
-  const d = await fetchJson(`${ESPN}${ESPN_PATH.AFL}/scoreboard?dates=${f(t - 864e5)}-${f(t + 864e5)}`);
+  const days = await Promise.allSettled([t - 864e5, t, t + 864e5].map(ms => fetchJson(`${ESPN}${ESPN_PATH.AFL}/scoreboard?dates=${f(ms)}`)));
+  const d = { events: days.filter(r => r.status === "fulfilled").flatMap(r => r.value.events || []) };
   const norm = s => String(s || "").toLowerCase();
   const same = (a, b) => norm(a).includes(norm(b)) || norm(b).includes(norm(a));
   return (d.events || []).find(ev => {
@@ -488,8 +695,8 @@ async function findAflEspnEvent(e) {
 }
 async function buildLineup(e) {
   const out = { available: false, confirmed: false, starters: { home: [], away: [] }, roster: { home: [], away: [] }, leaders: [], teamStats: [], note: "" };
-  const sport = ESPN_PATH[e.league];
-  if (!sport) { out.note = e.league === "Boxing" ? "Lineups do not apply to boxing. Fighter records are shown above." : "No lineup source for this league."; return out; }
+  const sport = e.espnPath || ESPN_PATH[e.league];
+  if (!sport || e.kind) { out.note = e.kind === "race" ? "The entry list is shown above." : e.kind === "fight" || e.league === "Boxing" ? "Lineups do not apply to combat sports. Fighter records are shown above." : "No lineup source for this league."; return out; }
   let id = e.sourceId, ids = { home: e.homeId, away: e.awayId };
   if (e.league === "AFL") {
     const ev = await findAflEspnEvent(e);
@@ -537,8 +744,8 @@ function extractPlays(sm) {
     .filter(p => p.text).slice(-25).reverse();
 }
 async function buildPlays(e) {
-  const sport = ESPN_PATH[e.league];
-  if (!sport) return [];
+  const sport = e.espnPath || ESPN_PATH[e.league];
+  if (!sport || e.kind) return [];
   let id = e.sourceId;
   if (e.league === "AFL") { const ev = await findAflEspnEvent(e); if (!ev) return []; id = ev.id; }
   return extractPlays(await fetchJson(`${ESPN}${sport}/summary?event=${encodeURIComponent(id)}`));
@@ -708,7 +915,8 @@ route("GET", "/api/plays", async ({ res, url }) => {
 });
 
 /* ----- picks and combos ----- */
-const outPick = ({ userId, key, ...p }) => p;
+const outPick = ({ userId, ...p }) => p;
+const matchName = e => e.kind === "race" ? e.home : `${e.home} vs ${e.away}`;
 route("GET", "/api/picks", ({ res, user }) => send(res, 200, { picks: userPicks(user.id).sort((a, b) => b.createdAt - a.createdAt).slice(0, 300).map(outPick) }), true);
 route("POST", "/api/picks", async ({ res, user, body }) => {
   const { list } = await getEvents();
@@ -719,9 +927,9 @@ route("POST", "/api/picks", async ({ res, user, body }) => {
   const stake = checkStake(user, body.stake);
   if (db.picks.some(p => p.userId === user.id && p.eventId === e.id && p.status === "pending" && p.key === q.key)) throw new HttpError(409, "You already made that exact pick.");
   user.credits = round2(user.credits - stake);
-  const pick = { id: crypto.randomUUID(), userId: user.id, eventId: e.id, league: e.league, match: `${e.home} vs ${e.away}`, type: body.type, value: body.value, key: q.key,
+  const pick = { id: crypto.randomUUID(), userId: user.id, eventId: e.id, league: e.league, match: matchName(e), type: body.type, value: body.value, key: q.key,
     label: q.label, stake, odds: q.odds, pct: q.pct, status: "pending", payout: 0, createdAt: Date.now(), startMs: e.startMs || Date.parse(e.date) || null };
-  db.picks.push(pick); checkAchievements(user); saveDb();
+  db.picks.push(pick); awardXp(user, 10); checkAchievements(user); saveDb();
   send(res, 201, { pick: outPick(pick), user: publicUser(user) });
 }, true);
 route("POST", "/api/combos", async ({ res, user, body }) => {
@@ -735,7 +943,7 @@ route("POST", "/api/combos", async ({ res, user, body }) => {
     seen.add(e.id);
     const q = Model.quote(e, list, l.type, l.value);
     if (!q) throw new HttpError(400, "One of your combo picks is not valid.");
-    legs.push({ eventId: e.id, league: e.league, match: `${e.home} vs ${e.away}`, type: l.type, value: l.value, key: q.key, label: q.label, odds: q.odds, pct: q.pct, startMs: e.startMs || Date.parse(e.date) || null, status: "pending" });
+    legs.push({ eventId: e.id, league: e.league, match: matchName(e), type: l.type, value: l.value, key: q.key, label: q.label, odds: q.odds, pct: q.pct, startMs: e.startMs || Date.parse(e.date) || null, status: "pending" });
   }
   const stake = checkStake(user, body.stake), key = "combo:" + legs.map(l => `${l.eventId}|${l.key}`).sort().join(",");
   if (db.picks.some(p => p.userId === user.id && p.status === "pending" && p.key === key)) throw new HttpError(409, "You already placed that exact combo.");
@@ -743,7 +951,7 @@ route("POST", "/api/combos", async ({ res, user, body }) => {
   const pick = { id: crypto.randomUUID(), userId: user.id, league: "Combo", type: "combo", legs, key, label: `${legs.length}-leg combo`, match: legs.map(l => l.match).join(" + "), stake,
     odds: Math.min(COMBO_MAX_ODDS, round2(legs.reduce((t, l) => t * l.odds, 1))), pct: null, status: "pending", payout: 0, createdAt: Date.now(), startMs: Math.min(...legs.map(l => l.startMs || Infinity)) };
   if (!Number.isFinite(pick.startMs)) pick.startMs = null;
-  db.picks.push(pick); checkAchievements(user); saveDb();
+  db.picks.push(pick); awardXp(user, 15); checkAchievements(user); saveDb();
   send(res, 201, { pick: outPick(pick), user: publicUser(user) });
 }, true);
 route("DELETE", "/api/picks/:id", ({ res, user, params }) => {
@@ -759,6 +967,17 @@ route("DELETE", "/api/picks/:id", ({ res, user, params }) => {
 const champList = () => db.champions.filter(c => c.userId && db.users[c.userId]).slice(-6).reverse().map(c => ({ kind: c.kind, key: c.key, username: db.users[c.userId].username, net: c.net }));
 route("GET", "/api/leaderboard", ({ res, user, url }) => {
   const period = url.searchParams.get("period");
+  if (period === "xp" || period === "accuracy") {
+    const st = {};
+    db.picks.forEach(p => { if (p.status !== "won" && p.status !== "lost") return; const r = st[p.userId] || (st[p.userId] = { settled: 0, won: 0 }); r.settled++; if (p.status === "won") r.won++; });
+    let rows = Object.values(db.users).map(u => { const lv = levelOf(u.xp || 0), r = st[u.id] || { settled: 0, won: 0 };
+      return { id: u.id, username: u.username, xp: u.xp || 0, level: lv.level, title: lv.title, settled: r.settled, won: r.won, winRate: r.settled ? Math.round(1000 * r.won / r.settled) / 10 : 0, titles: titlesOf(u.id) }; });
+    rows = period === "xp" ? rows.sort((a, b) => b.xp - a.xp || a.username.localeCompare(b.username))
+      : rows.filter(r => r.settled >= 10).sort((a, b) => b.winRate - a.winRate || b.settled - a.settled);
+    rows = rows.map((r, i) => ({ ...r, rank: i + 1 }));
+    const me = user ? rows.find(r => r.id === user.id) : null;
+    return send(res, 200, { period, top: rows.slice(0, 50).map(({ id, ...r }) => r), me: me ? { rank: me.rank, xp: me.xp, winRate: me.winRate } : null, players: rows.length, champions: champList(), updated: Date.now() });
+  }
   if (period === "week" || period === "month") {
     const { key, rows } = rankedPeriod(period), me = user ? rows.find(r => r.id === user.id) : null;
     return send(res, 200, { period, key, top: rows.slice(0, 50).map(({ id, ...r }) => r), me: me ? { rank: me.rank, net: me.net } : null, players: rows.length, champions: champList(), updated: Date.now() });
@@ -772,16 +991,35 @@ route("GET", "/api/profile/:username", ({ res, params }) => {
   const row = board(Object.keys(db.users)).find(r => r.id === u.id), { inLeague, underdogWin, comboWin, bigWin, ...stats } = userStats(u);
   const recent = userPicks(u.id).filter(p => ["won", "lost", "void"].includes(p.status)).sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0)).slice(0, 10)
     .map(p => ({ match: p.match, label: p.label, status: p.status, stake: p.stake, odds: p.odds, payout: p.payout, combo: !!p.legs }));
-  send(res, 200, { username: u.username, joined: u.createdAt, rank: row.rank, total: row.total, streak: u.streak || 0, stats, titles: titlesOf(u.id), recent,
+  send(res, 200, { username: u.username, joined: u.createdAt, rank: row.rank, total: row.total, streak: u.streak || 0, stats, titles: titlesOf(u.id), recent, xp: u.xp || 0, ...levelOf(u.xp || 0),
     badges: Object.entries(u.badges || {}).map(([id, at]) => ({ id, at, name: (BADGES.find(b => b.id === id) || {}).name || id })) });
 });
 route("GET", "/api/challenges", ({ res, user }) => {
   const wk = weekStart(dayKey()), w = weekProgress(user, wk), done = user.goalsDone || {};
-  send(res, 200, { week: wk, streak: user.streak || 0, nextBonus: Math.min(STREAK_MAX, DAILY_BONUS + (user.streak || 0) * STREAK_STEP),
+  const dk = dayKey(), dp = dayProgress(user, dk), dd = user.dailyDone || {};
+  send(res, 200, { week: wk, day: dk, streak: user.streak || 0, nextBonus: Math.min(STREAK_MAX, DAILY_BONUS + (user.streak || 0) * STREAK_STEP), xp: user.xp || 0, ...levelOf(user.xp || 0),
+    daily: dailyFor(dk).map(c => ({ id: c.id, name: c.name, target: c.target, reward: c.reward, progress: Math.min(c.target, c.progress(dp)), done: !!dd[`${dk}:${c.id}`] })), sweep: !!dd[`${dk}:sweep`],
+    levels: LEVEL_TITLES.map(([level, title]) => ({ level, title, xp: xpFor(level) })),
     goals: GOALS.map(g => ({ id: g.id, name: g.name, target: g.target, reward: g.reward, progress: Math.min(g.target, g.progress(w)), done: !!done[`${wk}:${g.id}`] })),
     badges: BADGES.map(b => ({ id: b.id, name: b.name, desc: b.desc, reward: b.reward, earnedAt: (user.badges || {})[b.id] || null })),
     activity: (user.notifications || []).slice(-20).reverse().map(n => ({ text: n.text, at: n.at })) });
 }, true);
+
+// Recent wins by all players and today's numbers, for the home page ticker.
+route("GET", "/api/ticker", ({ res }) => {
+  const dk = dayKey(), today = db.picks.filter(p => dayKey(p.createdAt) === dk);
+  const wins = db.picks.filter(p => p.status === "won" && db.users[p.userId]).sort((a, b) => (b.settledAt || 0) - (a.settledAt || 0)).slice(0, 12)
+    .map(p => ({ username: db.users[p.userId].username, label: p.label, match: p.match, league: p.league, odds: p.odds, payout: p.payout, at: p.settledAt }));
+  const sports = {}; today.forEach(p => legsOf(p).forEach(l => { sports[l.league] = (sports[l.league] || 0) + 1; }));
+  send(res, 200, { wins, today: { picks: today.length, players: new Set(today.map(p => p.userId)).size, staked: today.reduce((t, p) => t + p.stake, 0), hot: Object.entries(sports).sort((a, b) => b[1] - a[1]).slice(0, 5) }, players: Object.keys(db.users).length });
+});
+// How the community is picking one match (single and combo picks on the match winner).
+route("GET", "/api/consensus", ({ res, url }) => {
+  const id = url.searchParams.get("eventId") || "", counts = {};
+  let n = 0;
+  db.picks.forEach(p => legsOf(p).forEach(l => { if (l.eventId === id) { n++; const k = l.type === "winner" ? l.value?.winner : l.type === "race" && l.value?.market === "win" ? l.value.driver : null; if (k) counts[k] = (counts[k] || 0) + 1; } }));
+  send(res, 200, { picks: n, winner: Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([name, c]) => ({ name, count: c })) });
+});
 
 /* ----- friends leagues ----- */
 const mineLeagues = u => db.leagues.filter(l => l.members.includes(u.id));

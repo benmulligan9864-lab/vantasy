@@ -16,11 +16,13 @@
   <nav>
     <button class="nav-btn active" data-page="home">Home</button>
     <button class="nav-btn" data-page="sports">Matches</button>
+    <button class="nav-btn" data-page="standings">Standings</button>
     <button class="nav-btn" data-page="market">Team Market</button>
     <button class="nav-btn" data-page="predictions">My Picks</button>
     <button class="nav-btn" data-page="leaderboard">Leaderboard</button>
     <button class="nav-btn" data-page="rewards">Rewards</button>
     <button class="nav-btn" data-page="leagues">Friends leagues</button>
+    <button class="nav-btn" data-page="howto">How to play</button>
     <button class="nav-btn" data-page="settings">Data settings</button>
   </nav>
   <div class="account">
@@ -34,38 +36,75 @@
     <div class="hero">
       <span class="tag">YOUR SPORTS PREDICTION HUB</span>
       <h1>FOLLOW THE GAME.<br><span>CALL THE RESULT.</span></h1>
-      <p>Live fixtures, team stats, lineups, play-by-play and chance estimates for AFL, NFL, NBA, NHL, Premier League, A-League, NRL, College Football and Boxing. Make an account, get 1,000 free credits plus a daily bonus that grows with your streak, build combos, and climb the weekly leaderboard.</p>
+      <p>Live fixtures, standings, team stats, lineups, play-by-play and chance estimates across 19 real sports and leagues: UFC, Formula 1, NASCAR, Big Bash cricket, rugby union, AFL, NRL, NFL, NBA, NBL, college basketball, NHL, MLB, Premier League, Champions League, La Liga, A-League, college football and boxing. Get 1,000 free credits, a daily bonus that grows with your streak, daily challenges, XP levels and badges. Play money only.</p>
       <button class="primary-btn" data-go="sports">EXPLORE MATCHES →</button>
       <button class="secondary-btn" id="hero-signup" hidden>CREATE FREE ACCOUNT</button>
     </div>
-    <div class="stats">
+    <div class="stats stats4">
       <div class="stat-card"><span>CREDITS</span><strong id="home-points">–</strong></div>
+      <div class="stat-card"><span>LEVEL</span><strong id="home-level">–</strong><div class="estimate-track xp-track"><i id="home-xpbar" style="width:0%"></i></div></div>
       <div class="stat-card"><span>PICKS MADE</span><strong id="home-picks">0</strong></div>
       <div class="stat-card"><span>WON PICKS</span><strong id="home-correct">0</strong></div>
     </div>
+    <div id="home-daily"></div>
+    <div class="section-head"><h2>SPORTS</h2><span class="muted">Tap a sport to see its matches</span></div>
+    <div id="home-sports" class="sport-grid"></div>
+    <div class="section-head"><h2>FEATURED</h2><span class="muted">Next big fight and next race</span></div>
+    <div id="home-featured" class="event-grid"></div>
     <div class="section-head"><h2>LIVE & UPCOMING</h2><span id="last-updated" class="muted">Waiting for data…</span></div>
     <div id="home-events" class="event-grid"></div>
+    <div class="home-cols">
+      <div class="panel"><h2>RECENT WINS</h2><div id="home-ticker" class="fp-list"><p class="muted small">Loading…</p></div></div>
+      <div class="panel"><h2>TODAY ON VANTASY</h2><div id="home-today"><p class="muted small">Loading…</p></div></div>
+    </div>
   </section>
 
   <section id="sports" class="page">
     <div class="page-heading"><span class="tag">FIXTURES & RESULTS</span><h1>MATCH CENTRE</h1><p>Choose a match or fight to see stats, lineups, chance estimates and payouts.</p></div>
-    <div class="filters">
-      <button class="filter-btn active" data-filter="All">All</button>
-      <button class="filter-btn" data-filter="AFL">AFL</button>
-      <button class="filter-btn" data-filter="NFL">NFL</button>
-      <button class="filter-btn" data-filter="NHL">NHL</button>
-      <button class="filter-btn" data-filter="NBA">NBA</button>
-      <button class="filter-btn" data-filter="Premier League">Premier League</button>
-      <button class="filter-btn" data-filter="A-League">A-League</button>
-      <button class="filter-btn" data-filter="NRL">NRL</button>
-      <button class="filter-btn" data-filter="Boxing">Boxing</button>
-      <button class="filter-btn" data-filter="College Football">College Football</button>
-      <button class="filter-btn" data-filter="Live">Live now</button>
-      <button class="filter-btn" data-filter="Upcoming">Upcoming</button>
-      <button class="filter-btn" data-filter="Finished">Finished</button>
+    <div class="filters" id="sport-filters"></div>
+    <div class="market-tools match-tools">
+      <select id="status-filter" aria-label="Match status"><option value="all">Any status</option><option value="live">Live now</option><option value="upcoming">Upcoming</option><option value="open">Open for picks</option><option value="today">Today</option><option value="finished">Finished</option></select>
+      <input id="match-search" type="search" placeholder="Search teams, fighters, races" aria-label="Search matches">
+      <select id="match-sort" aria-label="Sort matches"><option value="smart">Live first, then soonest</option><option value="soon">Soonest first</option><option value="recent">Most recent results</option><option value="close">Closest contests</option></select>
     </div>
     <div id="data-status" class="notice">Loading available fixtures…</div>
     <div id="sports-events" class="event-grid"></div>
+  </section>
+
+  <section id="standings" class="page">
+    <div class="page-heading"><span class="tag">TABLES, RANKINGS & LEADERS</span><h1>STANDINGS</h1><p>League tables built from every completed game the server has loaded, driver championships from this season's races, and UFC fighter form. Pick a sport.</p></div>
+    <div class="filters" id="standings-tabs"></div>
+    <div id="standings-body"></div>
+  </section>
+
+  <section id="howto" class="page">
+    <div class="page-heading"><span class="tag">NEW HERE?</span><h1>HOW TO PLAY</h1><p>Vantasy is a free prediction game with play money. Here is everything in one place.</p></div>
+    <div class="howto-grid">
+      <div class="panel"><h2>1 · MAKE AN ACCOUNT</h2><p>Sign up and get 1,000 free credits. Log in each day for a daily bonus that grows by 10 for every day in a row (up to 200). Credits are virtual: they can't be bought, cashed out or swapped for anything.</p></div>
+      <div class="panel"><h2>2 · OPEN A MATCH</h2><p>Go to Matches, pick a sport and open any fixture. The Match Centre shows chance estimates, form, team records, lineups, quarter-by-quarter scores, play-by-play and what other players are backing.</p></div>
+      <div class="panel"><h2>3 · MAKE A PICK</h2><p>Choose a pick type, set your stake (1–250 credits) and place it. The payout multiplier comes from the estimated chance: the less likely, the bigger the payout. Picks lock when the match starts and settle on their own after the final result.</p></div>
+      <div class="panel"><h2>4 · BUILD COMBOS</h2><p>Add 2 to 6 picks from different matches to the combo slip. Every pick must win, and the multipliers multiply (up to 200×).</p></div>
+    </div>
+    <div class="section-head"><h2>PICK TYPES</h2></div>
+    <div class="panel"><table class="stat-compare howto-table">
+      <tr><td><b>Match winner</b></td><td>Who wins. Soccer also has Draw.</td></tr>
+      <tr><td><b>Game predictions</b></td><td>Yes/no calls such as "total over 45.5" or "both teams score 20+".</td></tr>
+      <tr><td><b>Margin band</b></td><td>Close win or big win for a team (for example "by 1–7" or "by 8+").</td></tr>
+      <tr><td><b>UFC winner & method</b></td><td>Pick the fighter and how they win: KO/TKO, submission or decision.</td></tr>
+      <tr><td><b>UFC round</b></td><td>Which round the fight ends in, or that it goes the distance.</td></tr>
+      <tr><td><b>Race picks</b></td><td>F1 and NASCAR: race winner, podium (top 3), top 6, top 10, or one driver finishing ahead of another.</td></tr>
+      <tr><td><b>Exact score / margin / total</b></td><td>Hard calls with fixed big payouts (25×, 10×, 12×) for team sports.</td></tr>
+    </table></div>
+    <div class="section-head"><h2>LEVELS, CHALLENGES & BADGES</h2></div>
+    <div class="howto-grid">
+      <div class="panel"><h2>XP & LEVELS</h2><p>Earn XP for placing picks (+10), combos (+15), wins (+20 and more for bigger odds), daily logins (+15), challenges and badges. Each level up pays 25 credits × the new level. Titles go Rookie → Regular → Sharp → Pro → Expert → Elite → Legend.</p></div>
+      <div class="panel"><h2>DAILY CHALLENGES</h2><p>Three new challenges every day, the same for everyone. Finish all three for a sweep bonus.</p></div>
+      <div class="panel"><h2>WEEKLY GOALS</h2><p>Five bigger goals that reset every Monday.</p></div>
+      <div class="panel"><h2>BADGES</h2><p>23 one-time badges, from your first pick to sport-specific ones like Octagon oracle (UFC), Chequered flag (racing) and Howzat! (cricket).</p></div>
+    </div>
+    <div class="section-head"><h2>LEADERBOARDS & LEAGUES</h2></div>
+    <div class="panel"><p class="muted">Weekly and monthly boards rank net profit from settled picks, and the winner of each becomes a champion (★). There are also all-time credits, level and win-rate boards. Make a friends league, share its 6-letter code and chat with your crew.</p></div>
+    <p class="small-note">Chances are estimates from past results and are not guarantees. Vantasy is a game: there is no real money anywhere, and it is not gambling advice.</p>
   </section>
 
   <section id="market" class="page">
@@ -83,6 +122,11 @@
 
   <section id="predictions" class="page">
     <div class="page-heading"><span class="tag">YOUR ACTIVITY</span><h1>MY PICKS</h1><p>Picks are saved to your account and settled automatically when the match result is final.</p></div>
+    <div id="picks-summary"></div>
+    <div class="filters" id="picks-tabs">
+      <button class="filter-btn active" data-pfilter="all">All</button><button class="filter-btn" data-pfilter="pending">Open</button>
+      <button class="filter-btn" data-pfilter="won">Won</button><button class="filter-btn" data-pfilter="lost">Lost</button><button class="filter-btn" data-pfilter="combo">Combos</button>
+    </div>
     <div id="my-predictions"></div>
   </section>
 
@@ -92,6 +136,8 @@
       <button class="filter-btn active" data-period="week">This week</button>
       <button class="filter-btn" data-period="month">This month</button>
       <button class="filter-btn" data-period="all">All time</button>
+      <button class="filter-btn" data-period="xp">Level (XP)</button>
+      <button class="filter-btn" data-period="accuracy">Win rate</button>
     </div>
     <div id="champions" class="champions"></div>
     <div class="panel"><div id="board-rows"></div><p id="board-meta" class="muted small"></p></div>
@@ -194,7 +240,7 @@
 
 <div id="toasts" aria-live="polite"></div>
 
-<footer>VANTASY · FREE SPORTS PREDICTION GAME · VIRTUAL CREDITS ONLY</footer>
+<footer>VANTASY · FREE SPORTS PREDICTION GAME · VIRTUAL CREDITS ONLY · NO REAL MONEY</footer>
 <script src="model.js"></script>
 <script src="field.js"></script>
 <script src="script.js"></script>
